@@ -15,7 +15,7 @@ require (
 	github.com/tidwall/pretty v1.3.1
 	go.uber.org/fx v1.24.0
 	k8s.io/api v0.37.3
-	k8s.io/apimachinery v0.37.3
+	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.3
 )
 
