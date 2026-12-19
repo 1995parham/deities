@@ -10,7 +10,9 @@ import (
 	"github.com/1995parham/deities/internal/controller"
 	"github.com/1995parham/deities/internal/k8s"
 	"github.com/1995parham/deities/internal/logger"
+	"github.com/1995parham/deities/internal/notify"
 	"github.com/1995parham/deities/internal/registry"
+	"github.com/1995parham/deities/internal/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
@@ -103,6 +105,56 @@ func rejections() map[string]rejection {
 			mutate: func(cfg *config.Config) { cfg.Controller.Deployments[0].Container = "" },
 			want:   "controller.deployments[0].container: is required",
 		},
+		"negative rollout timeout": {
+			mutate: func(cfg *config.Config) { cfg.Controller.RolloutTimeout = -time.Second },
+			want:   "controller.rollout_timeout: must be at least 0",
+		},
+		"unknown workload kind": {
+			mutate: func(cfg *config.Config) { cfg.Controller.Deployments[0].Kind = "CronJob" },
+			want:   "controller.deployments[0].kind: must be one of [Deployment, StatefulSet, DaemonSet]",
+		},
+		"discovery namespace that kubernetes would reject": {
+			mutate: func(cfg *config.Config) { cfg.Controller.Discovery.Namespaces = []string{"Prod"} },
+			want:   "controller.discovery.namespaces[0]: must be a valid Kubernetes name",
+		},
+		"slack channel without a url": {
+			mutate: func(cfg *config.Config) {
+				cfg.Notify.Channels = []notify.Channel{{Type: notify.TypeSlack}}
+			},
+			want: `notify.channels[0].url: is required for a channel of type "slack"`,
+		},
+		"telegram channel without a chat": {
+			mutate: func(cfg *config.Config) {
+				cfg.Notify.Channels = []notify.Channel{{Type: notify.TypeTelegram, Token: "123:abc"}}
+			},
+			want: `notify.channels[0].chat_id: is required for a channel of type "telegram"`,
+		},
+		"unknown channel type": {
+			mutate: func(cfg *config.Config) {
+				cfg.Notify.Channels = []notify.Channel{{Type: "pager", URL: "https://example.com"}}
+			},
+			want: "notify.channels[0].type: must be one of [slack, telegram, webhook]",
+		},
+		"unknown channel event": {
+			mutate: func(cfg *config.Config) {
+				cfg.Notify.Channels = []notify.Channel{{Type: notify.TypeWebhook, URL: "https://example.com", Events: []string{"boom"}}}
+			},
+			want: "notify.channels[0].events[0]: must be one of",
+		},
+		"file state without a path": {
+			mutate: func(cfg *config.Config) { cfg.State = state.Config{Backend: state.BackendFile} },
+			want:   `state.path: is required when the state backend is "file"`,
+		},
+		"configmap state without a namespace": {
+			mutate: func(cfg *config.Config) {
+				cfg.State = state.Config{Backend: state.BackendConfigMap, Name: "deities-state"}
+			},
+			want: `state.namespace: is required when the state backend is "configmap"`,
+		},
+		"unknown state backend": {
+			mutate: func(cfg *config.Config) { cfg.State = state.Config{Backend: "redis"} },
+			want:   "state.backend: must be one of [memory, file, configmap]",
+		},
 		"registry auth without a password": {
 			mutate: func(cfg *config.Config) {
 				cfg.Controller.Registries[0].Auth = &registry.RegistryAuth{Username: "me", Password: ""}
@@ -163,4 +215,23 @@ func TestProvideRejectsZeroCheckInterval(t *testing.T) {
 	_, err := config.Provide()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "controller.check_interval")
+}
+
+func TestValidateAcceptsTheNewSections(t *testing.T) {
+	t.Parallel()
+
+	cfg := valid()
+	cfg.Controller.DryRun = true
+	cfg.Controller.WaitRollout = true
+	cfg.Controller.RolloutTimeout = 15 * time.Minute
+	cfg.Controller.Discovery = controller.Discovery{Enabled: true, Namespaces: []string{"production", "staging"}}
+	cfg.Controller.Deployments[0].Kind = "StatefulSet"
+	cfg.Notify.Channels = []notify.Channel{
+		{Type: notify.TypeSlack, URL: "${SLACK_URL}"},
+		{Type: notify.TypeTelegram, Token: "${TG_TOKEN}", ChatID: "-100", Events: []string{"rollout_failed", "rolled_back"}},
+		{Type: notify.TypeWebhook, URL: "https://example.com/hook"},
+	}
+	cfg.State = state.Config{Backend: state.BackendConfigMap, Namespace: "deities-system", Name: "deities-state"}
+
+	require.NoError(t, cfg.Validate())
 }
