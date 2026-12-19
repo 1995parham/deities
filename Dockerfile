@@ -16,4 +16,6 @@ WORKDIR /app
 
 COPY --from=builder /app/deities .
 
+EXPOSE 8080
+
 ENTRYPOINT ["./deities"]

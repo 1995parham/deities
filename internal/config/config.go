@@ -10,6 +10,9 @@ import (
 	"github.com/1995parham/deities/internal/controller"
 	"github.com/1995parham/deities/internal/k8s"
 	"github.com/1995parham/deities/internal/logger"
+	"github.com/1995parham/deities/internal/notify"
+	"github.com/1995parham/deities/internal/server"
+	"github.com/1995parham/deities/internal/state"
 	"github.com/knadh/koanf/parsers/toml/v2"
 	"github.com/knadh/koanf/providers/env/v2"
 	"github.com/knadh/koanf/providers/file"
@@ -27,6 +30,9 @@ type Config struct {
 	Controller controller.Config `json:"controller" koanf:"controller"`
 	K8s        k8s.Config        `json:"k8s"        koanf:"k8s"`
 	Logger     logger.Config     `json:"logger"     koanf:"logger"`
+	Server     server.Config     `json:"server"     koanf:"server"`
+	State      state.Config      `json:"state"      koanf:"state"`
+	Notify     notify.Config     `json:"notify"     koanf:"notify"`
 }
 
 // Provide loads the configuration from defaults, config.toml and the

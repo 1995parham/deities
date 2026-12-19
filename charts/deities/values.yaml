@@ -32,9 +32,49 @@ rbac:
   # Specifies whether RBAC resources should be created
   create: true
   # Use ClusterRole and ClusterRoleBinding (true) or Role and RoleBinding (false)
-  # When using ClusterRole, deities can manage deployments across all namespaces
-  # When using Role, deities can only manage deployments in the release namespace
+  # When using ClusterRole, deities can manage workloads across all namespaces
+  # When using Role, deities can only manage workloads in the release namespace
+  # (and discovery is limited to that namespace automatically)
   clusterWide: true
+  # Allow reading Secrets, so that deities can authenticate to private registries
+  # with a workload's own imagePullSecrets. Off by default: it is a broad permission
+  # (cluster-wide when clusterWide is true). Without it, put registry credentials in
+  # config.controller.registries instead.
+  readPullSecrets: false
+
+# HTTP server: health probes, Prometheus metrics, and the optional webhook.
+service:
+  enabled: true
+  type: ClusterIP
+  # Also the port deities listens on inside the pod.
+  port: 8080
+  annotations: {}
+
+# Liveness (/healthz) and readiness (/readyz) probes. Readiness turns true once
+# the first check cycle has completed.
+probes:
+  enabled: true
+
+metrics:
+  serviceMonitor:
+    # Create a Prometheus Operator ServiceMonitor for /metrics.
+    enabled: false
+    interval: 30s
+    labels: {}
+
+# Webhook: lets a registry (Docker Hub, Harbor, GitHub Packages, or any HTTP
+# client) announce a push so the update is applied immediately instead of at the
+# next check_interval. Enabled by giving deities a secret token:
+#
+#   kubectl create secret generic deities-webhook --from-literal=token="$(openssl rand -hex 24)"
+#
+# and calling  POST /webhook?token=<token>  (or with an "Authorization: Bearer"
+# or "X-Deities-Token" header). Expose the Service with an Ingress to receive
+# calls from outside the cluster.
+webhook:
+  tokenSecretRef:
+    name: ""
+    key: token
 
 # Pod annotations
 podAnnotations: {}
@@ -86,10 +126,63 @@ config:
     # Path to kubeconfig (empty for in-cluster config)
     kubeconfig: ""
 
+  # HTTP server. The address defaults to ":<service.port>"; set it to override.
+  server: {}
+
+  # Where deities remembers what it has seen and done, so that restarting deities
+  # itself does not forget it:
+  #   memory    nothing is kept (default)
+  #   configmap a ConfigMap in the release namespace (the chart grants the access)
+  #   file      a file; mount a volume with extraVolumes/extraVolumeMounts and set path
+  state:
+    backend: memory
+    path: ""
+    namespace: ""
+    name: ""
+
+  # Notifications. Keep secrets out of values with ${VAR} and extraEnv:
+  # notify:
+  #   channels:
+  #     - type: slack
+  #       url: "${SLACK_WEBHOOK_URL}"
+  #     - type: telegram
+  #       token: "${TELEGRAM_TOKEN}"
+  #       chat_id: "-1001234567890"
+  #       events: [restarted, rollout_failed, rolled_back]   # default: all
+  #     - type: webhook
+  #       url: "https://example.com/hooks/deities"
+  # Event types: restarted, tag_updated, rollout_succeeded, rollout_failed,
+  # rolled_back, failed.
+  notify:
+    channels: []
+
   # Controller configuration
   controller:
     # How often to check for image updates (e.g., "5m", "1h", "30s")
     check_interval: "5m"
+
+    # Only report what would be restarted or updated.
+    dry_run: false
+
+    # Follow each rollout deities starts, and report when it does not complete
+    # within rollout_timeout.
+    wait_rollout: true
+    rollout_timeout: "10m"
+
+    # Revert a tag update (deities.io/semver) whose rollout fails, and never pick
+    # that tag again. Restarts for a new digest of the same tag cannot be rolled
+    # back, so they are only reported.
+    rollback: false
+
+    # Discovery: watch every Deployment, StatefulSet or DaemonSet labelled
+    #   deities.io/watch: "true"
+    # reading its images from its own pod template. See the README for the
+    # annotations (deities.io/containers, deities.io/semver, ...).
+    discovery:
+      enabled: true
+      # Namespaces to look in; empty means all (or only the release namespace
+      # when rbac.clusterWide is false).
+      namespaces: []
 
     # Registries configuration (define registry addresses and authentication)
     #
@@ -128,6 +221,9 @@ config:
     registries:
       - name: "https://registry-1.docker.io"
 
+    # Statically configured images and workloads. Optional: with discovery you
+    # can label workloads instead and leave both lists empty.
+    #
     # Images to monitor (each image references a registry)
     # Example:
     # images:
@@ -142,7 +238,8 @@ config:
     #     tag: "main"
     images: []
 
-    # Deployments to manage
+    # Workloads to manage; kind is Deployment (default), StatefulSet or DaemonSet,
+    # and image must name the same repository as one of the images above.
     # Example:
     # deployments:
     #   - name: "nginx-deployment"

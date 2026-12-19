@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/1995parham/deities/internal/dockerconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,25 +22,8 @@ type Config struct {
 	Kubeconfig string `json:"kubeconfig" koanf:"kubeconfig"`
 }
 
-var ErrImagePullPolicyNotAlways = errors.New("container does not have imagePullPolicy set to Always")
-
-type ContainerNotFoundError struct {
-	Container string
-	Namespace string
-	Name      string
-}
-
-func (err ContainerNotFoundError) Error() string {
-	return fmt.Sprintf(
-		"container %s not found in deployment %s/%s or no ready running pods found",
-		err.Container,
-		err.Namespace,
-		err.Name,
-	)
-}
-
 type Client struct {
-	clientset *kubernetes.Clientset
+	clientset kubernetes.Interface
 	logger    *slog.Logger
 }
 
@@ -56,87 +40,269 @@ func NewClient(kubeconfig string, logger *slog.Logger) (*Client, error) {
 		return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
 	}
 
+	return NewClientWith(clientset, logger), nil
+}
+
+// NewClientWith wraps an existing clientset, which is how tests use a fake one.
+func NewClientWith(clientset kubernetes.Interface, logger *slog.Logger) *Client {
 	return &Client{
 		clientset: clientset,
 		logger:    logger,
-	}, nil
+	}
 }
 
 func Provide(cfg Config, logger *slog.Logger) (*Client, error) {
 	return NewClient(cfg.Kubeconfig, logger)
 }
 
-func (c *Client) GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error) {
-	deployment, err := c.clientset.AppsV1().Deployments(namespace).Get(
-		ctx,
-		name,
-		metav1.GetOptions{}, //nolint:exhaustruct_v5
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get deployment %s/%s: %w", namespace, name, err)
+func fromDeployment(obj *appsv1.Deployment) Workload {
+	return Workload{
+		Ref:         Ref{Kind: KindDeployment, Namespace: obj.Namespace, Name: obj.Name},
+		Labels:      obj.Labels,
+		Annotations: obj.Annotations,
+		Selector:    obj.Spec.Selector,
+		Containers:  obj.Spec.Template.Spec.Containers,
+		PullSecrets: secretNames(obj.Spec.Template.Spec.ImagePullSecrets),
 	}
-
-	return deployment, nil
 }
 
-func (c *Client) RolloutRestart(ctx context.Context, namespace, name string) error {
-	deployment, err := c.GetDeployment(ctx, namespace, name)
-	if err != nil {
-		return err
+func fromStatefulSet(obj *appsv1.StatefulSet) Workload {
+	return Workload{
+		Ref:         Ref{Kind: KindStatefulSet, Namespace: obj.Namespace, Name: obj.Name},
+		Labels:      obj.Labels,
+		Annotations: obj.Annotations,
+		Selector:    obj.Spec.Selector,
+		Containers:  obj.Spec.Template.Spec.Containers,
+		PullSecrets: secretNames(obj.Spec.Template.Spec.ImagePullSecrets),
+	}
+}
+
+func fromDaemonSet(obj *appsv1.DaemonSet) Workload {
+	return Workload{
+		Ref:         Ref{Kind: KindDaemonSet, Namespace: obj.Namespace, Name: obj.Name},
+		Labels:      obj.Labels,
+		Annotations: obj.Annotations,
+		Selector:    obj.Spec.Selector,
+		Containers:  obj.Spec.Template.Spec.Containers,
+		PullSecrets: secretNames(obj.Spec.Template.Spec.ImagePullSecrets),
+	}
+}
+
+func secretNames(refs []corev1.LocalObjectReference) []string {
+	names := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		names = append(names, ref.Name)
 	}
 
-	if deployment.Spec.Template.Annotations == nil {
-		deployment.Spec.Template.Annotations = make(map[string]string)
+	return names
+}
+
+// Get returns one workload.
+func (c *Client) Get(ctx context.Context, ref Ref) (Workload, error) {
+	switch ref.Kind {
+	case KindDeployment:
+		obj, err := c.clientset.AppsV1().Deployments(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return Workload{}, fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		return fromDeployment(obj), nil
+	case KindStatefulSet:
+		obj, err := c.clientset.AppsV1().StatefulSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return Workload{}, fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		return fromStatefulSet(obj), nil
+	case KindDaemonSet:
+		obj, err := c.clientset.AppsV1().DaemonSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return Workload{}, fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		return fromDaemonSet(obj), nil
+	default:
+		return Workload{}, fmt.Errorf("%w: %q", ErrUnsupportedKind, ref.Kind)
+	}
+}
+
+// ListWatched returns every workload, of every supported kind, that carries the
+// label "<labelKey>=true". namespaces limits the search; empty means the whole
+// cluster. A kind or namespace the service account may not list is skipped
+// with a warning rather than failing the whole discovery.
+func (c *Client) ListWatched(ctx context.Context, namespaces []string, labelKey string) ([]Workload, error) {
+	if len(namespaces) == 0 {
+		namespaces = []string{metav1.NamespaceAll}
 	}
 
-	deployment.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().Format(time.RFC3339)
+	options := metav1.ListOptions{LabelSelector: labelKey + "=true"} //nolint:exhaustruct_v5
 
-	if _, err := c.clientset.AppsV1().Deployments(namespace).Update(
-		ctx,
-		deployment,
-		metav1.UpdateOptions{}, //nolint:exhaustruct_v5
-	); err != nil {
-		return fmt.Errorf("failed to restart deployment: %w", err)
+	var (
+		out      []Workload
+		failures []error
+	)
+
+	for _, namespace := range namespaces {
+		deployments, err := c.clientset.AppsV1().Deployments(namespace).List(ctx, options)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("listing deployments in %q: %w", namespace, err))
+		} else {
+			for i := range deployments.Items {
+				out = append(out, fromDeployment(&deployments.Items[i]))
+			}
+		}
+
+		statefulSets, err := c.clientset.AppsV1().StatefulSets(namespace).List(ctx, options)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("listing statefulsets in %q: %w", namespace, err))
+		} else {
+			for i := range statefulSets.Items {
+				out = append(out, fromStatefulSet(&statefulSets.Items[i]))
+			}
+		}
+
+		daemonSets, err := c.clientset.AppsV1().DaemonSets(namespace).List(ctx, options)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("listing daemonsets in %q: %w", namespace, err))
+		} else {
+			for i := range daemonSets.Items {
+				out = append(out, fromDaemonSet(&daemonSets.Items[i]))
+			}
+		}
+	}
+
+	if len(failures) == 3*len(namespaces) {
+		// Nothing could be listed at all: that is an error, not an empty cluster.
+		return nil, errors.Join(failures...)
+	}
+
+	for _, failure := range failures {
+		c.logger.Warn("Discovery incomplete", slog.String("error", failure.Error()))
+	}
+
+	return out, nil
+}
+
+// mutate fetches the workload's object, applies change to its pod template and
+// updates it, using the right typed API for the kind.
+func (c *Client) mutate(ctx context.Context, ref Ref, change func(template *corev1.PodTemplateSpec) error) error {
+	switch ref.Kind {
+	case KindDeployment:
+		api := c.clientset.AppsV1().Deployments(ref.Namespace)
+
+		obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		if err := change(&obj.Spec.Template); err != nil {
+			return err
+		}
+
+		if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
+			return fmt.Errorf("failed to update %s: %w", ref, err)
+		}
+	case KindStatefulSet:
+		api := c.clientset.AppsV1().StatefulSets(ref.Namespace)
+
+		obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		if err := change(&obj.Spec.Template); err != nil {
+			return err
+		}
+
+		if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
+			return fmt.Errorf("failed to update %s: %w", ref, err)
+		}
+	case KindDaemonSet:
+		api := c.clientset.AppsV1().DaemonSets(ref.Namespace)
+
+		obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		if err := change(&obj.Spec.Template); err != nil {
+			return err
+		}
+
+		if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
+			return fmt.Errorf("failed to update %s: %w", ref, err)
+		}
+	default:
+		return fmt.Errorf("%w: %q", ErrUnsupportedKind, ref.Kind)
 	}
 
 	return nil
 }
 
-func (c *Client) GetCurrentImageDigest(ctx context.Context, namespace, name, container string) (string, error) {
-	deployment, err := c.GetDeployment(ctx, namespace, name)
-	if err != nil {
-		return "", err
-	}
+// RolloutRestart does what `kubectl rollout restart` does: it stamps the pod
+// template with the current time, which makes the controller roll new pods.
+func (c *Client) RolloutRestart(ctx context.Context, ref Ref) error {
+	return c.mutate(ctx, ref, func(template *corev1.PodTemplateSpec) error {
+		if template.Annotations == nil {
+			template.Annotations = make(map[string]string)
+		}
 
-	labelSelector := metav1.FormatLabelSelector(deployment.Spec.Selector)
+		template.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().Format(time.RFC3339)
 
-	pods, err := c.clientset.CoreV1().Pods(namespace).List(
+		return nil
+	})
+}
+
+// SetContainerImage changes the image of one container, which makes the
+// workload roll out by itself.
+func (c *Client) SetContainerImage(ctx context.Context, ref Ref, container, image string) error {
+	return c.mutate(ctx, ref, func(template *corev1.PodTemplateSpec) error {
+		for i := range template.Spec.Containers {
+			if template.Spec.Containers[i].Name == container {
+				template.Spec.Containers[i].Image = image
+
+				return nil
+			}
+		}
+
+		return fmt.Errorf("%w: %s in %s", ErrContainerNotFound, container, ref)
+	})
+}
+
+// ReadyImageIDs returns the image ID that every ready, running pod of the
+// workload reports for the container. A workload with no such pod yields a
+// ContainerNotFoundError.
+func (c *Client) ReadyImageIDs(ctx context.Context, w Workload, container string) ([]string, error) {
+	pods, err := c.clientset.CoreV1().Pods(w.Namespace).List(
 		ctx,
 		metav1.ListOptions{ //nolint:exhaustruct_v5
-			LabelSelector: labelSelector,
+			LabelSelector: metav1.FormatLabelSelector(w.Selector),
 		},
 	)
 	if err != nil {
-		return "", fmt.Errorf("failed to list pods for deployment %s/%s: %w", namespace, name, err)
+		return nil, fmt.Errorf("failed to list pods for %s: %w", w.Ref, err)
 	}
 
-	for _, pod := range pods.Items {
-		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning || !isPodReady(&pod) {
+	var imageIDs []string
+
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning || !isPodReady(pod) {
 			continue
 		}
 
 		for _, containerStatus := range pod.Status.ContainerStatuses {
 			if containerStatus.Name == container && containerStatus.Ready {
-				return containerStatus.ImageID, nil
+				imageIDs = append(imageIDs, containerStatus.ImageID)
 			}
 		}
 	}
 
-	return "", ContainerNotFoundError{
-		Container: container,
-		Namespace: namespace,
-		Name:      name,
+	if len(imageIDs) == 0 {
+		return nil, ContainerNotFoundError{Container: container, Namespace: w.Namespace, Name: w.Name}
 	}
+
+	return imageIDs, nil
 }
 
 func isPodReady(pod *corev1.Pod) bool {
@@ -147,4 +313,175 @@ func isPodReady(pod *corev1.Pod) bool {
 	}
 
 	return false
+}
+
+// RolloutStatus reports whether the workload has finished rolling out its
+// latest pod template, with a description of what it is waiting for. It returns
+// ErrRolloutFailed when the workload itself says it has given up.
+func (c *Client) RolloutStatus(ctx context.Context, ref Ref) (bool, string, error) {
+	switch ref.Kind {
+	case KindDeployment:
+		obj, err := c.clientset.AppsV1().Deployments(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return false, "", fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		return deploymentStatus(obj)
+	case KindStatefulSet:
+		obj, err := c.clientset.AppsV1().StatefulSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return false, "", fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		done, message := statefulSetStatus(obj)
+
+		return done, message, nil
+	case KindDaemonSet:
+		obj, err := c.clientset.AppsV1().DaemonSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return false, "", fmt.Errorf("failed to get %s: %w", ref, err)
+		}
+
+		done, message := daemonSetStatus(obj)
+
+		return done, message, nil
+	default:
+		return false, "", fmt.Errorf("%w: %q", ErrUnsupportedKind, ref.Kind)
+	}
+}
+
+func deploymentStatus(obj *appsv1.Deployment) (bool, string, error) {
+	for _, condition := range obj.Status.Conditions {
+		if condition.Type == appsv1.DeploymentProgressing && condition.Reason == "ProgressDeadlineExceeded" {
+			return false, "", fmt.Errorf("%w: %s", ErrRolloutFailed, condition.Message)
+		}
+	}
+
+	replicas := int32(1)
+	if obj.Spec.Replicas != nil {
+		replicas = *obj.Spec.Replicas
+	}
+
+	switch {
+	case obj.Generation > obj.Status.ObservedGeneration:
+		return false, "waiting for the new spec to be observed", nil
+	case obj.Status.UpdatedReplicas < replicas:
+		return false, fmt.Sprintf("%d of %d replicas updated", obj.Status.UpdatedReplicas, replicas), nil
+	case obj.Status.Replicas > obj.Status.UpdatedReplicas:
+		return false, fmt.Sprintf("%d old replicas pending termination", obj.Status.Replicas-obj.Status.UpdatedReplicas), nil
+	case obj.Status.AvailableReplicas < obj.Status.UpdatedReplicas:
+		return false, fmt.Sprintf("%d of %d updated replicas available", obj.Status.AvailableReplicas, obj.Status.UpdatedReplicas), nil
+	default:
+		return true, "complete", nil
+	}
+}
+
+func statefulSetStatus(obj *appsv1.StatefulSet) (bool, string) {
+	if obj.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+		return true, "updateStrategy is OnDelete; pods are replaced manually"
+	}
+
+	replicas := int32(1)
+	if obj.Spec.Replicas != nil {
+		replicas = *obj.Spec.Replicas
+	}
+
+	switch {
+	case obj.Generation > obj.Status.ObservedGeneration:
+		return false, "waiting for the new spec to be observed"
+	case obj.Status.UpdatedReplicas < replicas:
+		return false, fmt.Sprintf("%d of %d replicas updated", obj.Status.UpdatedReplicas, replicas)
+	case obj.Status.ReadyReplicas < replicas:
+		return false, fmt.Sprintf("%d of %d replicas ready", obj.Status.ReadyReplicas, replicas)
+	case obj.Status.UpdateRevision != obj.Status.CurrentRevision:
+		return false, "waiting for the update revision to become current"
+	default:
+		return true, "complete"
+	}
+}
+
+func daemonSetStatus(obj *appsv1.DaemonSet) (bool, string) {
+	if obj.Spec.UpdateStrategy.Type == appsv1.OnDeleteDaemonSetStrategyType {
+		return true, "updateStrategy is OnDelete; pods are replaced manually"
+	}
+
+	desired := obj.Status.DesiredNumberScheduled
+
+	switch {
+	case obj.Generation > obj.Status.ObservedGeneration:
+		return false, "waiting for the new spec to be observed"
+	case obj.Status.UpdatedNumberScheduled < desired:
+		return false, fmt.Sprintf("%d of %d nodes updated", obj.Status.UpdatedNumberScheduled, desired)
+	case obj.Status.NumberAvailable < desired:
+		return false, fmt.Sprintf("%d of %d updated pods available", obj.Status.NumberAvailable, desired)
+	default:
+		return true, "complete"
+	}
+}
+
+const rolloutPollInterval = 5 * time.Second
+
+// WaitRollout polls until the workload has finished rolling out, it reports
+// failure, or timeout passes. A timeout is reported as ErrRolloutFailed with
+// the last thing the workload was waiting for.
+func (c *Client) WaitRollout(ctx context.Context, ref Ref, timeout time.Duration) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+
+	ticker := time.NewTicker(rolloutPollInterval)
+	defer ticker.Stop()
+
+	last := "no status observed"
+
+	for {
+		done, message, err := c.RolloutStatus(ctx, ref)
+
+		switch {
+		case err != nil && errors.Is(err, ErrRolloutFailed):
+			return err
+		case err != nil:
+			// A transient API error should not fail the rollout; keep waiting.
+			c.logger.Debug("Rollout status unavailable", slog.String("workload", ref.String()), slog.String("error", err.Error()))
+		case done:
+			return nil
+		default:
+			last = message
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %s: %w", ref, ctx.Err())
+		case <-deadline.C:
+			return fmt.Errorf("%w: %s did not finish within %s (%s)", ErrRolloutFailed, ref, timeout, last)
+		case <-ticker.C:
+		}
+	}
+}
+
+// PullSecretAuth looks the registry host up in the named imagePullSecrets
+// (type kubernetes.io/dockerconfigjson) of a namespace, and returns the
+// credentials stored there, which is what the kubelet itself would use.
+func (c *Client) PullSecretAuth(
+	ctx context.Context,
+	namespace string,
+	secretNames []string,
+	registryHost string,
+) (dockerconfig.Credentials, bool, error) {
+	for _, name := range secretNames {
+		secret, err := c.clientset.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		if err != nil {
+			return dockerconfig.Credentials{}, false, fmt.Errorf("failed to get pull secret %s/%s: %w", namespace, name, err)
+		}
+
+		creds, found, err := dockerconfig.Find(secret.Data[corev1.DockerConfigJsonKey], registryHost)
+		if err != nil {
+			return dockerconfig.Credentials{}, false, fmt.Errorf("pull secret %s/%s: %w", namespace, name, err)
+		}
+
+		if found {
+			return creds, true, nil
+		}
+	}
+
+	return dockerconfig.Credentials{}, false, nil
 }
