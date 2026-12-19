@@ -89,5 +89,41 @@ Process config to replace auth secretRef with environment variable placeholders
     {{- end -}}
   {{- end -}}
 {{- end -}}
+{{- if not $config.server.address -}}
+  {{- $_ := set $config.server "address" (printf ":%d" (int .Values.service.port)) -}}
+{{- end -}}
+{{- if .Values.webhook.tokenSecretRef.name -}}
+  {{- $_ := set $config.server "webhook_token" "${DEITIES_WEBHOOK_TOKEN}" -}}
+{{- end -}}
+{{- if and (not .Values.rbac.clusterWide) (not $config.controller.discovery.namespaces) -}}
+  {{- $_ := set $config.controller.discovery "namespaces" (list .Release.Namespace) -}}
+{{- end -}}
+{{- if eq $config.state.backend "configmap" -}}
+  {{- if not $config.state.namespace -}}
+    {{- $_ := set $config.state "namespace" .Release.Namespace -}}
+  {{- end -}}
+  {{- if not $config.state.name -}}
+    {{- $_ := set $config.state "name" (printf "%s-state" (include "deities.fullname" .)) -}}
+  {{- end -}}
+{{- end -}}
 {{- $config | toYaml -}}
+{{- end -}}
+
+{{/*
+The permissions Deities needs. Reading workloads and patching their pod template
+is the whole of it; pods are read to see which image each one runs. Pull secrets
+are only readable when rbac.readPullSecrets is set.
+*/}}
+{{- define "deities.rbacRules" -}}
+- apiGroups: ["apps"]
+  resources: ["deployments", "statefulsets", "daemonsets"]
+  verbs: ["get", "list", "update"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+{{- if .Values.rbac.readPullSecrets }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+{{- end }}
 {{- end -}}
