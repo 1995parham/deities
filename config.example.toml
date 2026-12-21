@@ -5,6 +5,12 @@
 # 2. Environment variables with prefix 'deities_'
 #    Example: deities_logger__level=debug
 #    (use __ to represent nested fields: logger.level -> deities_logger__level)
+#    Arrays (registries, images, deployments, notify.channels) can only be set in this file.
+#
+# The simplest setup needs almost none of this: label a Deployment, StatefulSet or
+# DaemonSet with  deities.io/watch: "true"  and Deities finds its images itself.
+# The [[controller.images]] / [[controller.deployments]] sections below are the
+# static alternative, and can be mixed with labels.
 
 # Logger configuration
 [logger]
@@ -16,7 +22,16 @@ kubeconfig = "$HOME/.kube/config" # Path to kubeconfig file (leave empty to use 
 
 # Controller configuration
 [controller]
-check_interval = "5m" # How often to check for image updates (default: 5m)
+check_interval = "5m"  # How often to check for image updates (default: 5m)
+dry_run = false        # Only log/notify what would happen
+wait_rollout = true    # Follow rollouts Deities starts and report how they end
+rollout_timeout = "10m"
+rollback = false       # Revert a deities.io/semver tag update whose rollout fails
+
+# Discovery of labelled workloads (deities.io/watch: "true")
+[controller.discovery]
+enabled = true
+namespaces = [] # empty = all namespaces
 
 # Registries configuration (define registry addresses and authentication)
 [[controller.registries]]
@@ -33,6 +48,8 @@ name = "https://registry-1.docker.io" # Docker Hub
 # username = "_json_key"
 # password = "${GCR_JSON_KEY}"
 
+# --- Static configuration (optional with discovery) ---
+
 # Images to monitor (each image references a registry)
 [[controller.images]]
 name = "nginx"
@@ -45,27 +62,62 @@ tag = "latest"
 # registry = "https://gcr.io"
 # tag = "production"
 
-# Kubernetes deployments to manage
+# Workloads to manage. `image` must name the same repository as an image above
+# (nginx does NOT match nginx-exporter). `kind` is Deployment (default),
+# StatefulSet or DaemonSet.
 [[controller.deployments]]
 name = "nginx-deployment"
 namespace = "default"
 container = "nginx"
-image = "nginx"           # Should match the image prefix from repositories
+image = "nginx"
 
 [[controller.deployments]]
-name = "myapp-deployment"
+kind = "StatefulSet"
+name = "myapp"
 namespace = "production"
 container = "app"
 image = "myorg/myapp"
 
-# Important: All deployments must have imagePullPolicy: Always
-# Example deployment manifest:
+# HTTP server: /healthz, /readyz, /metrics and, with a token, POST /webhook
+[server]
+address = ":8080" # empty disables the server
+# webhook_token = "${DEITIES_WEBHOOK_TOKEN}" # the webhook is off while this is empty
+
+# Where Deities remembers what it has seen and done
+[state]
+backend = "memory" # memory | file | configmap
+# path = "/var/lib/deities/state.json"    # file
+# namespace = "deities-system"            # configmap
+# name = "deities-state"                  # configmap
+
+# Notifications: slack, telegram or webhook. ${VAR} is expanded from the environment.
+# [[notify.channels]]
+# type = "slack"
+# url = "${SLACK_WEBHOOK_URL}"
+#
+# [[notify.channels]]
+# type = "telegram"
+# token = "${TELEGRAM_TOKEN}"
+# chat_id = "-1001234567890"
+# events = ["restarted", "rollout_failed", "rolled_back"] # default: all
+#
+# [[notify.channels]]
+# type = "webhook"
+# url = "https://example.com/hooks/deities"
+
+# Important: workloads restarted for a new digest must have imagePullPolicy: Always
+# Example workload manifest, discovered by label:
 #
 # apiVersion: apps/v1
 # kind: Deployment
 # metadata:
 #   name: nginx-deployment
 #   namespace: default
+#   labels:
+#     deities.io/watch: "true"
+#   annotations:
+#     deities.io/containers: "nginx"   # optional
+#     # deities.io/semver: "^1.27"     # optional: follow the newest matching tag
 # spec:
 #   replicas: 3
 #   selector:
@@ -79,4 +131,4 @@ image = "myorg/myapp"
 #       containers:
 #       - name: nginx
 #         image: nginx:latest
-#         imagePullPolicy: Always  # REQUIRED
+#         imagePullPolicy: Always  # REQUIRED for digest restarts

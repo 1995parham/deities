@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/1995parham/deities/internal/controller"
+	"github.com/1995parham/deities/internal/notify"
+	"github.com/1995parham/deities/internal/state"
 	"github.com/go-playground/validator/v10"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 )
@@ -86,6 +88,10 @@ func newValidator() (*validator.Validate, error) {
 
 	//nolint:exhaustruct_v5 // only the type is used, as a registration key.
 	validate.RegisterStructValidation(validateControllerConfig, controller.Config{})
+	//nolint:exhaustruct_v5 // only the type is used, as a registration key.
+	validate.RegisterStructValidation(validateChannel, notify.Channel{})
+	//nolint:exhaustruct_v5 // only the type is used, as a registration key.
+	validate.RegisterStructValidation(validateState, state.Config{})
 
 	return validate, nil
 }
@@ -144,45 +150,106 @@ func validateControllerConfig(sl validator.StructLevel) {
 	}
 }
 
+// validateChannel holds the rules that depend on a notification channel's type:
+// Slack and generic webhooks need a URL, Telegram needs a bot token and a chat.
+func validateChannel(sl validator.StructLevel) {
+	channel, ok := reflect.TypeAssert[notify.Channel](sl.Current())
+	if !ok {
+		return
+	}
+
+	require := func(value, field string) {
+		if value == "" {
+			sl.ReportError(value, field, field, "required_for_type", channel.Type)
+		}
+	}
+
+	switch channel.Type {
+	case notify.TypeSlack, notify.TypeWebhook:
+		require(channel.URL, "url")
+	case notify.TypeTelegram:
+		require(channel.Token, "token")
+		require(channel.ChatID, "chat_id")
+	}
+}
+
+// validateState requires the settings that each backend needs.
+func validateState(sl validator.StructLevel) {
+	cfg, ok := reflect.TypeAssert[state.Config](sl.Current())
+	if !ok {
+		return
+	}
+
+	require := func(value, field string) {
+		if value == "" {
+			sl.ReportError(value, field, field, "required_with_backend", cfg.Backend)
+		}
+	}
+
+	switch cfg.Backend {
+	case state.BackendFile:
+		require(cfg.Path, "path")
+	case state.BackendConfigMap:
+		require(cfg.Namespace, "namespace")
+		require(cfg.Name, "name")
+	}
+}
+
 // describe turns one field error into a line a human can act on without
 // knowing that go-playground/validator exists.
 func describe(fieldError validator.FieldError) string {
 	key, _ := strings.CutPrefix(fieldError.Namespace(), "Config.")
 
-	var reason string
+	return key + ": " + builtinReason(fieldError)
+}
 
+// builtinReason explains a failed validator tag that go-playground/validator
+// provides, and leaves the tags of this package to customReason.
+func builtinReason(fieldError validator.FieldError) string {
 	switch fieldError.Tag() {
 	case "required":
-		reason = "is required but missing or empty"
+		return "is required but missing or empty"
 	case "gt":
-		reason = fmt.Sprintf("must be greater than %s, got %v", fieldError.Param(), fieldError.Value())
+		return fmt.Sprintf("must be greater than %s, got %v", fieldError.Param(), fieldError.Value())
+	case "gte":
+		return fmt.Sprintf("must be at least %s, got %v", fieldError.Param(), fieldError.Value())
 	case "oneof":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"must be one of [%s], got %q",
 			strings.ReplaceAll(fieldError.Param(), " ", ", "), fieldError.Value(),
 		)
+	case "unique":
+		return fmt.Sprintf("is declared more than once (%q)", fieldError.Param())
+	default:
+		return customReason(fieldError)
+	}
+}
+
+// customReason explains a failed validator tag that this package registers.
+func customReason(fieldError validator.FieldError) string {
+	switch fieldError.Tag() {
+	case "required_for_type":
+		return fmt.Sprintf("is required for a channel of type %q", fieldError.Param())
+	case "required_with_backend":
+		return fmt.Sprintf("is required when the state backend is %q", fieldError.Param())
 	case "k8s_label":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"must be a valid Kubernetes name: lowercase alphanumeric or '-', "+
 				"starting and ending with an alphanumeric, at most 63 characters, got %q",
 			fieldError.Value(),
 		)
 	case "k8s_subdomain":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"must be a valid Kubernetes name: lowercase alphanumeric, '-' or '.', "+
 				"starting and ending with an alphanumeric, at most 253 characters, got %q",
 			fieldError.Value(),
 		)
 	case "registry_ref":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"refers to registry %q, which is not declared under controller.registries",
 			fieldError.Param(),
 		)
-	case "unique":
-		reason = fmt.Sprintf("is declared more than once (%q)", fieldError.Param())
 	default:
-		reason = fmt.Sprintf("does not satisfy the %q constraint", fieldError.Tag())
+		return fmt.Sprintf("does not satisfy the %q constraint", fieldError.Tag())
 	}
-
-	return key + ": " + reason
 }

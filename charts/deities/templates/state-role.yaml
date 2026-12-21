@@ -1,0 +1,35 @@
+{{- if and .Values.rbac.create (eq .Values.config.state.backend "configmap") }}
+{{- /* The state ConfigMap lives in one namespace, so it gets a namespaced Role even when the main permissions are cluster-wide. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "deities.roleName" . }}-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "deities.labels" . | nindent 4 }}
+rules:
+  # create cannot be limited to a name; get and update can.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.config.state.name | default (printf "%s-state" (include "deities.fullname" .)) | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "deities.roleBindingName" . }}-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "deities.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "deities.roleName" . }}-state
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "deities.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

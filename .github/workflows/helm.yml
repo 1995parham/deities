@@ -27,8 +27,16 @@ jobs:
       - name: create kind cluster
         uses: helm/kind-action@v1.15.2
 
+      # Test the chart with the binary of this commit, not the published image:
+      # the chart and the binary change together (probes, flags, config keys).
+      - name: build the image
+        run: docker build -t ghcr.io/1995parham/deities:ci .
+
+      - name: load the image into kind
+        run: kind load docker-image ghcr.io/1995parham/deities:ci --name chart-testing
+
       - name: run chart-testing (install)
-        run: ct install --all
+        run: ct install --all --helm-extra-set-args "--set=image.tag=ci --set=image.pullPolicy=Never"
 
   release:
     runs-on: ubuntu-latest
