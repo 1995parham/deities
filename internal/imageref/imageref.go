@@ -51,14 +51,12 @@ func Parse(text string) (Ref, error) {
 
 	var out Ref
 
-	rest, digest, hasDigest := strings.Cut(text, "@")
-	if hasDigest {
-		if !strings.Contains(digest, ":") {
-			return Ref{}, fmt.Errorf("%w: %q has a malformed digest", ErrInvalid, text)
-		}
-
-		out.Digest = digest
+	rest, digest, err := cutDigest(text)
+	if err != nil {
+		return Ref{}, err
 	}
+
+	out.Digest = digest
 
 	registry := ""
 
@@ -66,32 +64,62 @@ func Parse(text string) (Ref, error) {
 		registry, rest = first, remainder
 	}
 
-	// A tag is whatever follows the last ':' of the final path segment.
-	if colon := strings.LastIndex(rest, ":"); colon > strings.LastIndex(rest, "/") {
-		out.Tag = rest[colon+1:]
-		rest = rest[:colon]
-
-		if out.Tag == "" {
-			return Ref{}, fmt.Errorf("%w: %q has an empty tag", ErrInvalid, text)
-		}
+	rest, out.Tag, err = cutTag(rest, text)
+	if err != nil {
+		return Ref{}, err
 	}
 
 	if rest == "" || strings.HasSuffix(rest, "/") {
 		return Ref{}, fmt.Errorf("%w: %q", ErrInvalid, text)
 	}
 
-	out.Registry = NormalizeRegistry(registry)
-	out.Repository = rest
+	return fillDefaults(out, registry, rest), nil
+}
 
-	if out.Registry == DockerHubHost && !strings.Contains(out.Repository, "/") {
-		out.Repository = "library/" + out.Repository
+// cutDigest splits text at its "@" into the rest and the digest, which is
+// empty when text has none.
+func cutDigest(text string) (string, string, error) {
+	rest, digest, hasDigest := strings.Cut(text, "@")
+	if hasDigest && !strings.Contains(digest, ":") {
+		return "", "", fmt.Errorf("%w: %q has a malformed digest", ErrInvalid, text)
 	}
 
-	if out.Tag == "" && out.Digest == "" {
-		out.Tag = "latest"
+	return rest, digest, nil
+}
+
+// cutTag splits rest into the repository and the tag, which is empty when
+// rest has none. text is the full reference, for the error.
+func cutTag(rest, text string) (string, string, error) {
+	// A tag is whatever follows the last ':' of the final path segment.
+	colon := strings.LastIndex(rest, ":")
+	if colon <= strings.LastIndex(rest, "/") {
+		return rest, "", nil
 	}
 
-	return out, nil
+	tag := rest[colon+1:]
+	if tag == "" {
+		return "", "", fmt.Errorf("%w: %q has an empty tag", ErrInvalid, text)
+	}
+
+	return rest[:colon], tag, nil
+}
+
+// fillDefaults sets the registry and the repository of r the way Docker
+// does: an empty registry is Docker Hub, an official Docker Hub image lives
+// under "library/", and a reference with neither tag nor digest is "latest".
+func fillDefaults(r Ref, registry, repository string) Ref {
+	r.Registry = NormalizeRegistry(registry)
+	r.Repository = repository
+
+	if r.Registry == DockerHubHost && !strings.Contains(r.Repository, "/") {
+		r.Repository = "library/" + r.Repository
+	}
+
+	if r.Tag == "" && r.Digest == "" {
+		r.Tag = "latest"
+	}
+
+	return r
 }
 
 // looksLikeHost reports whether the first path component names a registry

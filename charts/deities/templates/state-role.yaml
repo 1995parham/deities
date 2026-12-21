@@ -8,9 +8,14 @@ metadata:
   labels:
     {{- include "deities.labels" . | nindent 4 }}
 rules:
+  # create cannot be limited to a name; get and update can.
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "create", "update"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.config.state.name | default (printf "%s-state" (include "deities.fullname" .)) | quote }}]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

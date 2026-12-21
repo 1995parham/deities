@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/1995parham/deities/internal/logger"
 	"github.com/1995parham/deities/internal/notify"
 	"github.com/1995parham/deities/internal/registry"
+	"github.com/1995parham/deities/internal/server"
 	"github.com/1995parham/deities/internal/state"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,15 +31,23 @@ func valid() config.Config {
 	return config.Config{
 		Out: fx.Out{},
 		Controller: controller.Config{
-			CheckInterval: 5 * time.Minute,
-			Registries:    []registry.Registry{{Name: dockerHub, Auth: nil}},
-			Images:        []registry.Image{{Name: nginx, Registry: dockerHub, Tag: "latest"}},
+			CheckInterval:  5 * time.Minute,
+			DryRun:         false,
+			WaitRollout:    false,
+			RolloutTimeout: 0,
+			Rollback:       false,
+			Discovery:      controller.Discovery{Enabled: false, Namespaces: nil},
+			Registries:     []registry.Registry{{Name: dockerHub, Auth: nil}},
+			Images:         []registry.Image{{Name: nginx, Registry: dockerHub, Tag: "latest"}},
 			Deployments: []controller.Deployment{
-				{Name: "nginx-deployment", Namespace: "default", Container: nginx, Image: nginx},
+				{Kind: "", Name: "nginx-deployment", Namespace: "default", Container: nginx, Image: nginx},
 			},
 		},
 		K8s:    k8s.Config{Kubeconfig: ""},
 		Logger: logger.Config{Level: "info"},
+		Server: server.Config{Address: "", WebhookToken: ""},
+		State:  state.Config{Backend: "", Path: "", Namespace: "", Name: ""},
+		Notify: notify.Config{Channels: nil},
 	}
 }
 
@@ -61,6 +71,17 @@ type rejection struct {
 }
 
 func rejections() map[string]rejection {
+	out := settingsRejections()
+	maps.Copy(out, registryRejections())
+	maps.Copy(out, deploymentRejections())
+	maps.Copy(out, notifyRejections())
+	maps.Copy(out, stateRejections())
+
+	return out
+}
+
+// settingsRejections break the scalar settings of the controller and the logger.
+func settingsRejections() map[string]rejection {
 	return map[string]rejection{
 		"zero check interval": {
 			mutate: func(cfg *config.Config) { cfg.Controller.CheckInterval = 0 },
@@ -74,6 +95,20 @@ func rejections() map[string]rejection {
 			mutate: func(cfg *config.Config) { cfg.Logger.Level = "verbose" },
 			want:   "logger.level: must be one of [debug, info, warn, error]",
 		},
+		"negative rollout timeout": {
+			mutate: func(cfg *config.Config) { cfg.Controller.RolloutTimeout = -time.Second },
+			want:   "controller.rollout_timeout: must be at least 0",
+		},
+		"discovery namespace that kubernetes would reject": {
+			mutate: func(cfg *config.Config) { cfg.Controller.Discovery.Namespaces = []string{"Prod"} },
+			want:   "controller.discovery.namespaces[0]: must be a valid Kubernetes name",
+		},
+	}
+}
+
+// registryRejections break the registries and the images.
+func registryRejections() map[string]rejection {
+	return map[string]rejection{
 		"image without a tag": {
 			mutate: func(cfg *config.Config) { cfg.Controller.Images[0].Tag = "" },
 			want:   "controller.images[0].tag: is required",
@@ -91,6 +126,18 @@ func rejections() map[string]rejection {
 			},
 			want: "controller.registries[1].name: is declared more than once",
 		},
+		"registry auth without a password": {
+			mutate: func(cfg *config.Config) {
+				cfg.Controller.Registries[0].Auth = &registry.RegistryAuth{Username: "me", Password: ""}
+			},
+			want: "controller.registries[0].auth.password: is required",
+		},
+	}
+}
+
+// deploymentRejections break the deployments.
+func deploymentRejections() map[string]rejection {
+	return map[string]rejection{
 		"duplicate deployment": {
 			mutate: func(cfg *config.Config) {
 				cfg.Controller.Deployments = append(cfg.Controller.Deployments, cfg.Controller.Deployments[0])
@@ -105,61 +152,71 @@ func rejections() map[string]rejection {
 			mutate: func(cfg *config.Config) { cfg.Controller.Deployments[0].Container = "" },
 			want:   "controller.deployments[0].container: is required",
 		},
-		"negative rollout timeout": {
-			mutate: func(cfg *config.Config) { cfg.Controller.RolloutTimeout = -time.Second },
-			want:   "controller.rollout_timeout: must be at least 0",
-		},
 		"unknown workload kind": {
 			mutate: func(cfg *config.Config) { cfg.Controller.Deployments[0].Kind = "CronJob" },
 			want:   "controller.deployments[0].kind: must be one of [Deployment, StatefulSet, DaemonSet]",
 		},
-		"discovery namespace that kubernetes would reject": {
-			mutate: func(cfg *config.Config) { cfg.Controller.Discovery.Namespaces = []string{"Prod"} },
-			want:   "controller.discovery.namespaces[0]: must be a valid Kubernetes name",
-		},
+	}
+}
+
+// notifyRejections break the notify section.
+func notifyRejections() map[string]rejection {
+	return map[string]rejection{
 		"slack channel without a url": {
 			mutate: func(cfg *config.Config) {
-				cfg.Notify.Channels = []notify.Channel{{Type: notify.TypeSlack}}
+				cfg.Notify.Channels = []notify.Channel{
+					{Type: notify.TypeSlack, URL: "", Token: "", ChatID: "", Events: nil},
+				}
 			},
 			want: `notify.channels[0].url: is required for a channel of type "slack"`,
 		},
 		"telegram channel without a chat": {
 			mutate: func(cfg *config.Config) {
-				cfg.Notify.Channels = []notify.Channel{{Type: notify.TypeTelegram, Token: "123:abc"}}
+				cfg.Notify.Channels = []notify.Channel{
+					{Type: notify.TypeTelegram, URL: "", Token: "123:abc", ChatID: "", Events: nil},
+				}
 			},
 			want: `notify.channels[0].chat_id: is required for a channel of type "telegram"`,
 		},
 		"unknown channel type": {
 			mutate: func(cfg *config.Config) {
-				cfg.Notify.Channels = []notify.Channel{{Type: "pager", URL: "https://example.com"}}
+				cfg.Notify.Channels = []notify.Channel{
+					{Type: "pager", URL: "https://example.com", Token: "", ChatID: "", Events: nil},
+				}
 			},
 			want: "notify.channels[0].type: must be one of [slack, telegram, webhook]",
 		},
 		"unknown channel event": {
 			mutate: func(cfg *config.Config) {
-				cfg.Notify.Channels = []notify.Channel{{Type: notify.TypeWebhook, URL: "https://example.com", Events: []string{"boom"}}}
+				cfg.Notify.Channels = []notify.Channel{
+					{Type: notify.TypeWebhook, URL: "https://example.com", Token: "", ChatID: "", Events: []string{"boom"}},
+				}
 			},
 			want: "notify.channels[0].events[0]: must be one of",
 		},
+	}
+}
+
+// stateRejections break the state section.
+func stateRejections() map[string]rejection {
+	return map[string]rejection{
 		"file state without a path": {
-			mutate: func(cfg *config.Config) { cfg.State = state.Config{Backend: state.BackendFile} },
-			want:   `state.path: is required when the state backend is "file"`,
+			mutate: func(cfg *config.Config) {
+				cfg.State = state.Config{Backend: state.BackendFile, Path: "", Namespace: "", Name: ""}
+			},
+			want: `state.path: is required when the state backend is "file"`,
 		},
 		"configmap state without a namespace": {
 			mutate: func(cfg *config.Config) {
-				cfg.State = state.Config{Backend: state.BackendConfigMap, Name: "deities-state"}
+				cfg.State = state.Config{Backend: state.BackendConfigMap, Path: "", Namespace: "", Name: "deities-state"}
 			},
 			want: `state.namespace: is required when the state backend is "configmap"`,
 		},
 		"unknown state backend": {
-			mutate: func(cfg *config.Config) { cfg.State = state.Config{Backend: "redis"} },
-			want:   "state.backend: must be one of [memory, file, configmap]",
-		},
-		"registry auth without a password": {
 			mutate: func(cfg *config.Config) {
-				cfg.Controller.Registries[0].Auth = &registry.RegistryAuth{Username: "me", Password: ""}
+				cfg.State = state.Config{Backend: "redis", Path: "", Namespace: "", Name: ""}
 			},
-			want: "controller.registries[0].auth.password: is required",
+			want: "state.backend: must be one of [memory, file, configmap]",
 		},
 	}
 }
@@ -227,11 +284,19 @@ func TestValidateAcceptsTheNewSections(t *testing.T) {
 	cfg.Controller.Discovery = controller.Discovery{Enabled: true, Namespaces: []string{"production", "staging"}}
 	cfg.Controller.Deployments[0].Kind = "StatefulSet"
 	cfg.Notify.Channels = []notify.Channel{
-		{Type: notify.TypeSlack, URL: "${SLACK_URL}"},
-		{Type: notify.TypeTelegram, Token: "${TG_TOKEN}", ChatID: "-100", Events: []string{"rollout_failed", "rolled_back"}},
-		{Type: notify.TypeWebhook, URL: "https://example.com/hook"},
+		{Type: notify.TypeSlack, URL: "${SLACK_URL}", Token: "", ChatID: "", Events: nil},
+		{ //nolint:gosec // the token is an environment placeholder, not a secret.
+			Type:   notify.TypeTelegram,
+			URL:    "",
+			Token:  "${TG_TOKEN}",
+			ChatID: "-100",
+			Events: []string{"rollout_failed", "rolled_back"},
+		},
+		{Type: notify.TypeWebhook, URL: "https://example.com/hook", Token: "", ChatID: "", Events: nil},
 	}
-	cfg.State = state.Config{Backend: state.BackendConfigMap, Namespace: "deities-system", Name: "deities-state"}
+	cfg.State = state.Config{
+		Backend: state.BackendConfigMap, Path: "", Namespace: "deities-system", Name: "deities-state",
+	}
 
 	require.NoError(t, cfg.Validate())
 }

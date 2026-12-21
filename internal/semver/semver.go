@@ -5,6 +5,7 @@
 package semver
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"regexp"
@@ -17,6 +18,14 @@ var (
 	ErrInvalidVersion = errors.New("invalid version")
 	// ErrInvalidConstraint is returned for malformed constraint expressions.
 	ErrInvalidConstraint = errors.New("invalid constraint")
+)
+
+// The parts of a version, numbered as partial.parts counts them and as
+// rangeOf bumps them.
+const (
+	majorPart = 1
+	minorPart = 2
+	patchPart = 3
 )
 
 // Version is a parsed semantic version. Missing minor and patch parts of a
@@ -78,19 +87,12 @@ func comparePre(left, right []string) int {
 	}
 
 	for i := 0; i < len(left) && i < len(right); i++ {
-		if cmp := compareIdentifier(left[i], right[i]); cmp != 0 {
-			return cmp
+		if result := compareIdentifier(left[i], right[i]); result != 0 {
+			return result
 		}
 	}
 
-	switch {
-	case len(left) < len(right):
-		return -1
-	case len(left) > len(right):
-		return 1
-	default:
-		return 0
-	}
+	return cmp.Compare(len(left), len(right))
 }
 
 func compareIdentifier(left, right string) int {
@@ -139,8 +141,27 @@ func parsePartial(text string) (partial, error) {
 
 	core, pre, hasPre := strings.Cut(trimmed, "-")
 
+	out, err := parseCore(core, text)
+	if err != nil {
+		return partial{}, err
+	}
+
+	if hasPre {
+		if out.wildcard || pre == "" {
+			return partial{}, fmt.Errorf("%w: %q", ErrInvalidVersion, text)
+		}
+
+		out.pre = strings.Split(pre, ".")
+	}
+
+	return out, nil
+}
+
+// parseCore parses the major, minor and patch parts of core, the version
+// text without its pre-release. text is the full version, for the error.
+func parseCore(core, text string) (partial, error) {
 	parts := strings.Split(core, ".")
-	if core == "" || len(parts) > 3 {
+	if core == "" || len(parts) > patchPart {
 		return partial{}, fmt.Errorf("%w: %q", ErrInvalidVersion, text)
 	}
 
@@ -163,14 +184,6 @@ func parsePartial(text string) (partial, error) {
 
 		*fields[i] = number
 		out.parts = i + 1
-	}
-
-	if hasPre {
-		if out.wildcard || pre == "" {
-			return partial{}, fmt.Errorf("%w: %q", ErrInvalidVersion, text)
-		}
-
-		out.pre = strings.Split(pre, ".")
 	}
 
 	return out, nil
@@ -320,30 +333,47 @@ func expand(op string, p partial, original string) []comparator {
 
 	switch op {
 	case "", "=", "==":
-		if p.parts == 3 && !p.wildcard {
-			return []comparator{{op: "=", version: low}}
-		}
-
-		return rangeOf(p, low, p.parts) // "1.2", "1.x", "*"
+		return exactRange(p, low)
 	case "^":
-		// Everything up to the next change of the left-most non-zero part.
-		switch {
-		case p.parts <= 1 || p.major > 0:
-			return rangeOf(p, low, 1)
-		case p.parts == 2 || p.minor > 0:
-			return rangeOf(p, low, 2)
-		default:
-			return rangeOf(p, low, 3)
-		}
+		return caretRange(p, low)
 	case "~", "~>":
-		if p.parts <= 1 {
-			return rangeOf(p, low, 1)
-		}
-
-		return rangeOf(p, low, 2)
+		return tildeRange(p, low)
 	default:
 		return []comparator{{op: op, version: low}}
 	}
+}
+
+// exactRange expands "=": a full version matches itself only, and a partial
+// one matches every version that starts with it.
+func exactRange(p partial, low Version) []comparator {
+	if p.parts == patchPart && !p.wildcard {
+		return []comparator{{op: "=", version: low}}
+	}
+
+	return rangeOf(p, low, p.parts) // "1.2", "1.x", "*"
+}
+
+// caretRange expands "^": everything up to the next change of the left-most
+// non-zero part.
+func caretRange(p partial, low Version) []comparator {
+	switch {
+	case p.parts <= majorPart || p.major > 0:
+		return rangeOf(p, low, majorPart)
+	case p.parts == minorPart || p.minor > 0:
+		return rangeOf(p, low, minorPart)
+	default:
+		return rangeOf(p, low, patchPart)
+	}
+}
+
+// tildeRange expands "~": patch changes when the minor part is given, minor
+// changes otherwise.
+func tildeRange(p partial, low Version) []comparator {
+	if p.parts <= majorPart {
+		return rangeOf(p, low, majorPart)
+	}
+
+	return rangeOf(p, low, minorPart)
 }
 
 // rangeOf returns ">=low" plus an upper bound that bumps the given part
@@ -356,10 +386,10 @@ func rangeOf(p partial, low Version, bump int) []comparator {
 	upper := Version{Major: low.Major, Minor: low.Minor, Patch: low.Patch, Pre: nil, Original: ""}
 
 	switch bump {
-	case 1:
+	case majorPart:
 		upper.Major++
 		upper.Minor, upper.Patch = 0, 0
-	case 2:
+	case minorPart:
 		upper.Minor++
 		upper.Patch = 0
 	default:
@@ -376,6 +406,21 @@ func rangeOf(p partial, low Version, bump int) []comparator {
 // lexicographically greatest matching tag wins (which suits date-like tags such
 // as "20260131"). skip lists tags that must not be returned.
 func Latest(tags []string, constraints *Constraints, pattern *regexp.Regexp, skip map[string]struct{}) (string, bool) {
+	best, found := latestVersion(tags, constraints, pattern, skip)
+	if found || constraints != nil || pattern == nil {
+		return best, found
+	}
+
+	// Pattern only, and nothing parsed as a version: fall back to ordering
+	// the matching tags as plain strings.
+	return latestString(tags, pattern, skip)
+}
+
+// latestVersion returns the highest tag that parses as a version and passes
+// candidate.
+func latestVersion(
+	tags []string, constraints *Constraints, pattern *regexp.Regexp, skip map[string]struct{},
+) (string, bool) {
 	var (
 		best    string
 		bestVer Version
@@ -383,24 +428,8 @@ func Latest(tags []string, constraints *Constraints, pattern *regexp.Regexp, ski
 	)
 
 	for _, tag := range tags {
-		if _, skipped := skip[tag]; skipped {
-			continue
-		}
-
-		if pattern != nil && !pattern.MatchString(tag) {
-			continue
-		}
-
-		version, err := Parse(tag)
-		if err != nil {
-			continue
-		}
-
-		if constraints != nil && !constraints.Check(version) {
-			continue
-		}
-
-		if constraints == nil && len(version.Pre) > 0 {
+		version, ok := candidate(tag, constraints, pattern, skip)
+		if !ok {
 			continue
 		}
 
@@ -409,12 +438,49 @@ func Latest(tags []string, constraints *Constraints, pattern *regexp.Regexp, ski
 		}
 	}
 
-	if found || constraints != nil || pattern == nil {
-		return best, found
+	return best, found
+}
+
+// candidate parses tag and reports whether Latest may return it: it is not
+// skipped, it matches pattern, and it satisfies constraints (or, with no
+// constraints, it is not a pre-release).
+func candidate(
+	tag string, constraints *Constraints, pattern *regexp.Regexp, skip map[string]struct{},
+) (Version, bool) {
+	var version Version
+
+	if _, skipped := skip[tag]; skipped {
+		return version, false
 	}
 
-	// Pattern only, and nothing parsed as a version: fall back to ordering
-	// the matching tags as plain strings.
+	if pattern != nil && !pattern.MatchString(tag) {
+		return version, false
+	}
+
+	version, err := Parse(tag)
+	if err != nil {
+		return version, false
+	}
+
+	if constraints != nil && !constraints.Check(version) {
+		return version, false
+	}
+
+	if constraints == nil && len(version.Pre) > 0 {
+		return version, false
+	}
+
+	return version, true
+}
+
+// latestString returns the greatest tag, as a plain string, that is not
+// skipped and matches pattern.
+func latestString(tags []string, pattern *regexp.Regexp, skip map[string]struct{}) (string, bool) {
+	var (
+		best  string
+		found bool
+	)
+
 	for _, tag := range tags {
 		if _, skipped := skip[tag]; skipped || !pattern.MatchString(tag) {
 			continue

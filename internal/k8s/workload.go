@@ -57,6 +57,7 @@ func (r Ref) String() string {
 // reads, independent of which of the three it is.
 type Workload struct {
 	Ref
+
 	Labels      map[string]string
 	Annotations map[string]string
 	Selector    *metav1.LabelSelector

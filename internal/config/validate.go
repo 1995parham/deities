@@ -200,46 +200,56 @@ func validateState(sl validator.StructLevel) {
 func describe(fieldError validator.FieldError) string {
 	key, _ := strings.CutPrefix(fieldError.Namespace(), "Config.")
 
-	var reason string
+	return key + ": " + builtinReason(fieldError)
+}
 
+// builtinReason explains a failed validator tag that go-playground/validator
+// provides, and leaves the tags of this package to customReason.
+func builtinReason(fieldError validator.FieldError) string {
 	switch fieldError.Tag() {
 	case "required":
-		reason = "is required but missing or empty"
+		return "is required but missing or empty"
 	case "gt":
-		reason = fmt.Sprintf("must be greater than %s, got %v", fieldError.Param(), fieldError.Value())
+		return fmt.Sprintf("must be greater than %s, got %v", fieldError.Param(), fieldError.Value())
 	case "gte":
-		reason = fmt.Sprintf("must be at least %s, got %v", fieldError.Param(), fieldError.Value())
-	case "required_for_type":
-		reason = fmt.Sprintf("is required for a channel of type %q", fieldError.Param())
-	case "required_with_backend":
-		reason = fmt.Sprintf("is required when the state backend is %q", fieldError.Param())
+		return fmt.Sprintf("must be at least %s, got %v", fieldError.Param(), fieldError.Value())
 	case "oneof":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"must be one of [%s], got %q",
 			strings.ReplaceAll(fieldError.Param(), " ", ", "), fieldError.Value(),
 		)
+	case "unique":
+		return fmt.Sprintf("is declared more than once (%q)", fieldError.Param())
+	default:
+		return customReason(fieldError)
+	}
+}
+
+// customReason explains a failed validator tag that this package registers.
+func customReason(fieldError validator.FieldError) string {
+	switch fieldError.Tag() {
+	case "required_for_type":
+		return fmt.Sprintf("is required for a channel of type %q", fieldError.Param())
+	case "required_with_backend":
+		return fmt.Sprintf("is required when the state backend is %q", fieldError.Param())
 	case "k8s_label":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"must be a valid Kubernetes name: lowercase alphanumeric or '-', "+
 				"starting and ending with an alphanumeric, at most 63 characters, got %q",
 			fieldError.Value(),
 		)
 	case "k8s_subdomain":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"must be a valid Kubernetes name: lowercase alphanumeric, '-' or '.', "+
 				"starting and ending with an alphanumeric, at most 253 characters, got %q",
 			fieldError.Value(),
 		)
 	case "registry_ref":
-		reason = fmt.Sprintf(
+		return fmt.Sprintf(
 			"refers to registry %q, which is not declared under controller.registries",
 			fieldError.Param(),
 		)
-	case "unique":
-		reason = fmt.Sprintf("is declared more than once (%q)", fieldError.Param())
 	default:
-		reason = fmt.Sprintf("does not satisfy the %q constraint", fieldError.Tag())
+		return fmt.Sprintf("does not satisfy the %q constraint", fieldError.Tag())
 	}
-
-	return key + ": " + reason
 }

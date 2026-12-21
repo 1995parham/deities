@@ -35,13 +35,6 @@ func NewRegistry() *Registry {
 	return &Registry{mu: sync.Mutex{}, families: nil}
 }
 
-func (r *Registry) add(f family) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	r.families = append(r.families, f)
-}
-
 // Handler serves the registry in the Prometheus text exposition format.
 func (r *Registry) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -128,7 +121,7 @@ type Counter struct {
 // NewCounter registers a counter.
 func (r *Registry) NewCounter(name, help string, labels ...string) *Counter {
 	counter := &Counter{
-		vec:    vec{mu: sync.Mutex{}, fqName: name, help: help, kind: "counter", labels: labels},
+		mu: sync.Mutex{}, fqName: name, help: help, kind: "counter", labels: labels,
 		values: map[string]float64{},
 	}
 	r.add(counter)
@@ -183,7 +176,7 @@ type Gauge struct {
 // NewGauge registers a gauge.
 func (r *Registry) NewGauge(name, help string, labels ...string) *Gauge {
 	gauge := &Gauge{
-		vec:    vec{mu: sync.Mutex{}, fqName: name, help: help, kind: "gauge", labels: labels},
+		mu: sync.Mutex{}, fqName: name, help: help, kind: "gauge", labels: labels,
 		values: map[string]float64{},
 	}
 	r.add(gauge)
@@ -239,13 +232,20 @@ type histogramSeries struct {
 // be ascending.
 func (r *Registry) NewHistogram(name, help string, bounds []float64, labels ...string) *Histogram {
 	histogram := &Histogram{
-		vec:    vec{mu: sync.Mutex{}, fqName: name, help: help, kind: "histogram", labels: labels},
+		mu: sync.Mutex{}, fqName: name, help: help, kind: "histogram", labels: labels,
 		bounds: slices.Clone(bounds),
 		series: map[string]*histogramSeries{},
 	}
 	r.add(histogram)
 
 	return histogram
+}
+
+func (r *Registry) add(f family) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.families = append(r.families, f)
 }
 
 // Observe records one observation.

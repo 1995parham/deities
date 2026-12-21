@@ -87,11 +87,11 @@ func run(
 
 	lc.Append(
 		fx.Hook{
-			OnStart: func(context.Context) error {
+			OnStart: func(startCtx context.Context) error {
 				logger.Info("Starting Deities application")
 
 				if srv.Enabled() {
-					if err := srv.Start(); err != nil {
+					if err := srv.Start(startCtx); err != nil {
 						cancel()
 
 						return err

@@ -87,6 +87,13 @@ Discovery is on by default (`controller.discovery.enabled`) and can be limited t
 (`controller.discovery.namespaces`). It works alongside the static `images`/`deployments` lists; a container that
 is in both is watched once, as configured.
 
+Anyone who can label a workload can opt it in, and Deities then updates it with its own permissions: with
+`rbac.clusterWide: true` it may update Deployments, StatefulSets and DaemonSets in every namespace. A discovered
+workload whose image is on a registry in `controller.registries` is checked with those credentials, so the digests
+and tags of that registry reach every namespace that discovery covers. When the namespaces do not trust each
+other, limit `controller.discovery.namespaces`, or keep credentials out of `controller.registries` and let each
+workload bring its own `imagePullSecrets`.
+
 | Annotation               | Meaning                                                                          |
 | ------------------------ | -------------------------------------------------------------------------------- |
 | `deities.io/containers`  | Comma-separated container names to watch. Default: every container.              |
@@ -142,6 +149,7 @@ webhook:
 
 Point the registry's webhook at `https://deities.example.com/webhook?token=<token>`. The token may also be sent as
 `Authorization: Bearer <token>` or `X-Deities-Token: <token>`. The webhook is **off** while no token is configured.
+Proxies and access logs can record a token in the URL, so prefer a header when the registry can send one.
 
 Docker Hub, Harbor and GitHub Packages (`package` events) payloads are understood, as is a plain
 `{"repository": "myorg/myapp", "tag": "stable"}` or `{"image": "ghcr.io/me/app:v1"}` from your own CI. Only images

@@ -8,30 +8,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	// latestTag is the tag a reference without a tag or digest gets.
+	latestTag = "latest"
+	// nginxRepository is the Docker Hub repository of the official nginx image.
+	nginxRepository = "library/nginx"
+)
+
 func TestParse(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]imageref.Ref{
-		"nginx": {Registry: "index.docker.io", Repository: "library/nginx", Tag: "latest", Digest: ""},
+		"nginx": {Registry: imageref.DockerHubHost, Repository: nginxRepository, Tag: latestTag, Digest: ""},
 		"nginx:1.27": {
-			Registry: "index.docker.io", Repository: "library/nginx", Tag: "1.27", Digest: "",
+			Registry: imageref.DockerHubHost, Repository: nginxRepository, Tag: "1.27", Digest: "",
 		},
 		"myorg/myapp:stable": {
-			Registry: "index.docker.io", Repository: "myorg/myapp", Tag: "stable", Digest: "",
+			Registry: imageref.DockerHubHost, Repository: "myorg/myapp", Tag: "stable", Digest: "",
 		},
 		"docker.io/myorg/myapp": {
-			Registry: "index.docker.io", Repository: "myorg/myapp", Tag: "latest", Digest: "",
+			Registry: imageref.DockerHubHost, Repository: "myorg/myapp", Tag: latestTag, Digest: "",
 		},
 		"ghcr.io/me/app:v1": {Registry: "ghcr.io", Repository: "me/app", Tag: "v1", Digest: ""},
 		"localhost:5000/app": {
-			Registry: "localhost:5000", Repository: "app", Tag: "latest", Digest: "",
+			Registry: "localhost:5000", Repository: "app", Tag: latestTag, Digest: "",
 		},
 		"registry.example.com:8443/team/app:2": {
 			Registry: "registry.example.com:8443", Repository: "team/app", Tag: "2", Digest: "",
 		},
 		"ghcr.io/me/app@sha256:abc": {Registry: "ghcr.io", Repository: "me/app", Tag: "", Digest: "sha256:abc"},
 		"nginx:1.27@sha256:abc": {
-			Registry: "index.docker.io", Repository: "library/nginx", Tag: "1.27", Digest: "sha256:abc",
+			Registry: imageref.DockerHubHost, Repository: nginxRepository, Tag: "1.27", Digest: "sha256:abc",
 		},
 	}
 
@@ -70,7 +77,7 @@ func TestNormalizeRegistry(t *testing.T) {
 
 	for input, want := range map[string]string{
 		"":                             "index.docker.io",
-		"https://registry-1.docker.io": "index.docker.io",
+		"https://registry-1.docker.io": imageref.DockerHubHost,
 		"docker.io":                    "index.docker.io",
 		"https://gcr.io/":              "gcr.io",
 		"http://localhost:5000":        "localhost:5000",
@@ -90,7 +97,7 @@ func TestMatches(t *testing.T) {
 
 	assert.True(t, nginx.Matches(""))
 	assert.True(t, nginx.Matches("nginx"))
-	assert.True(t, nginx.Matches("library/nginx"))
+	assert.True(t, nginx.Matches(nginxRepository))
 	assert.True(t, nginx.Matches("Library/NGINX"))
 	assert.False(t, nginx.Matches("nginx-exporter"))
 	assert.False(t, nginx.Matches("me/nginx"))

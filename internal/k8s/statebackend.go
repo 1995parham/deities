@@ -30,7 +30,8 @@ func (c *Client) ConfigMapBackend(namespace, name string) *ConfigMapBackend {
 
 // Load implements state.Backend.
 func (b *ConfigMapBackend) Load(ctx context.Context) (state.Snapshot, error) {
-	configMap, err := b.client.clientset.CoreV1().ConfigMaps(b.namespace).Get(ctx, b.name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+	//nolint:exhaustruct_v5 // the default options.
+	configMap, err := b.client.clientset.CoreV1().ConfigMaps(b.namespace).Get(ctx, b.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return state.Decode([]byte("{}"))
 	}
@@ -59,8 +60,8 @@ func (b *ConfigMapBackend) Save(ctx context.Context, snapshot state.Snapshot) er
 	configMap, err := api.Get(ctx, b.name, metav1.GetOptions{}) //nolint:exhaustruct_v5
 	if apierrors.IsNotFound(err) {
 		_, err = api.Create(ctx, &corev1.ConfigMap{ //nolint:exhaustruct_v5
-			ObjectMeta: metav1.ObjectMeta{Name: b.name, Namespace: b.namespace}, //nolint:exhaustruct_v5
-			Data:       map[string]string{stateKey: string(data)},
+			Name: b.name, Namespace: b.namespace, //nolint:exhaustruct_v5
+			Data: map[string]string{stateKey: string(data)},
 		}, metav1.CreateOptions{}) //nolint:exhaustruct_v5
 		if err != nil {
 			return fmt.Errorf("creating state ConfigMap %s/%s: %w", b.namespace, b.name, err)

@@ -7,11 +7,15 @@ package dockerconfig
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/1995parham/deities/internal/imageref"
 )
+
+// ErrAuthFormat means the auth field does not decode to "username:password".
+var ErrAuthFormat = errors.New("auth is not \"username:password\"")
 
 // Credentials are a username and password for one registry.
 type Credentials struct {
@@ -31,7 +35,7 @@ type entry struct {
 // not an error: it just has no credentials.
 func Find(data []byte, registryHost string) (Credentials, bool, error) {
 	if len(data) == 0 {
-		return Credentials{}, false, nil
+		return Credentials{Username: "", Password: ""}, false, nil
 	}
 
 	var config struct {
@@ -39,7 +43,7 @@ func Find(data []byte, registryHost string) (Credentials, bool, error) {
 	}
 
 	if err := json.Unmarshal(data, &config); err != nil {
-		return Credentials{}, false, fmt.Errorf("invalid docker config: %w", err)
+		return Credentials{Username: "", Password: ""}, false, fmt.Errorf("invalid docker config: %w", err)
 	}
 
 	want := imageref.NormalizeRegistry(registryHost)
@@ -51,13 +55,13 @@ func Find(data []byte, registryHost string) (Credentials, bool, error) {
 
 		creds, err := value.credentials()
 		if err != nil {
-			return Credentials{}, false, fmt.Errorf("entry for %q: %w", key, err)
+			return Credentials{Username: "", Password: ""}, false, fmt.Errorf("entry for %q: %w", key, err)
 		}
 
 		return creds, true, nil
 	}
 
-	return Credentials{}, false, nil
+	return Credentials{Username: "", Password: ""}, false, nil
 }
 
 func hostOf(key string) string {
@@ -73,17 +77,17 @@ func (e entry) credentials() (Credentials, error) {
 	}
 
 	if e.Auth == "" {
-		return Credentials{}, nil
+		return Credentials{Username: "", Password: ""}, nil
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(e.Auth)
 	if err != nil {
-		return Credentials{}, fmt.Errorf("auth is not base64: %w", err)
+		return Credentials{Username: "", Password: ""}, fmt.Errorf("auth is not base64: %w", err)
 	}
 
 	username, password, found := strings.Cut(string(decoded), ":")
 	if !found {
-		return Credentials{}, fmt.Errorf("auth is not \"username:password\"") //nolint:err113
+		return Credentials{Username: "", Password: ""}, ErrAuthFormat
 	}
 
 	return Credentials{Username: username, Password: password}, nil

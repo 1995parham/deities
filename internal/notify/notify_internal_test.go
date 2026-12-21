@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,9 @@ func sample() Event {
 		Image:     "myorg/myapp:stable",
 		From:      "sha256:0123456789abcdef0123",
 		To:        "sha256:fedcba9876543210fedc",
+		Detail:    "",
+		DryRun:    false,
+		Time:      time.Time{},
 	}
 }
 
@@ -64,7 +68,7 @@ func (c *capture) count() int {
 }
 
 func discard() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+	return slog.New(slog.DiscardHandler)
 }
 
 func TestText(t *testing.T) {

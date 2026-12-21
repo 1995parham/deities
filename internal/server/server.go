@@ -71,7 +71,7 @@ func New(cfg Config, ctrl Controller, m *metrics.Metrics, logger *slog.Logger) *
 		listener: nil,
 	}
 
-	server.http = &http.Server{
+	server.http = &http.Server{ //nolint:exhaustruct_v5
 		Addr:              cfg.Address,
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -116,9 +116,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 // Start listens and serves in the background. Listening happens before it
-// returns, so a port that is already taken is reported as an error.
-func (s *Server) Start() error {
-	listener, err := net.Listen("tcp", s.cfg.Address)
+// returns, so a port that is already taken is reported as an error. ctx only
+// bounds the listen, not the serving.
+func (s *Server) Start(ctx context.Context) error {
+	var listenConfig net.ListenConfig
+
+	listener, err := listenConfig.Listen(ctx, "tcp", s.cfg.Address)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", s.cfg.Address, err)
 	}
@@ -203,7 +206,9 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": result, "repository": event.Repository})
+	if err := json.NewEncoder(w).Encode(map[string]string{"status": result, "repository": event.Repository}); err != nil {
+		s.logger.Error("Failed to write the webhook response", slog.String("error", err.Error()))
+	}
 }
 
 func (s *Server) count(result string) {
@@ -234,6 +239,35 @@ type PushEvent struct {
 	Tag        string
 }
 
+// webhookPayload holds the fields of every payload that ParsePayload reads.
+type webhookPayload struct {
+	Repository json.RawMessage `json:"repository"`
+	Image      string          `json:"image"`
+	Tag        string          `json:"tag"`
+	PushData   struct {
+		Tag string `json:"tag"`
+	} `json:"push_data"`
+	EventData struct {
+		Repository struct {
+			RepoFullName string `json:"repo_full_name"`
+		} `json:"repository"`
+		Resources []struct {
+			Tag string `json:"tag"`
+		} `json:"resources"`
+	} `json:"event_data"`
+	Package struct {
+		Name           string `json:"name"`
+		Namespace      string `json:"namespace"`
+		PackageVersion struct {
+			ContainerMetadata struct {
+				Tag struct {
+					Name string `json:"name"`
+				} `json:"tag"`
+			} `json:"container_metadata"`
+		} `json:"package_version"`
+	} `json:"package"`
+}
+
 // ParsePayload extracts the pushed repository from the payloads of the
 // registries people commonly use:
 //
@@ -245,33 +279,7 @@ type PushEvent struct {
 // A well-formed JSON body that matches none of them is not an error: it yields
 // an empty Repository, and the controller checks everything.
 func ParsePayload(body []byte) (PushEvent, error) {
-	var payload struct {
-		Repository json.RawMessage `json:"repository"`
-		Image      string          `json:"image"`
-		Tag        string          `json:"tag"`
-		PushData   struct {
-			Tag string `json:"tag"`
-		} `json:"push_data"`
-		EventData struct {
-			Repository struct {
-				RepoFullName string `json:"repo_full_name"`
-			} `json:"repository"`
-			Resources []struct {
-				Tag string `json:"tag"`
-			} `json:"resources"`
-		} `json:"event_data"`
-		Package struct {
-			Name           string `json:"name"`
-			Namespace      string `json:"namespace"`
-			PackageVersion struct {
-				ContainerMetadata struct {
-					Tag struct {
-						Name string `json:"name"`
-					} `json:"tag"`
-				} `json:"container_metadata"`
-			} `json:"package_version"`
-		} `json:"package"`
-	}
+	var payload webhookPayload
 
 	if len(strings.TrimSpace(string(body))) == 0 {
 		return PushEvent{Repository: "", Tag: ""}, nil
@@ -283,19 +291,11 @@ func ParsePayload(body []byte) (PushEvent, error) {
 
 	event := PushEvent{Repository: "", Tag: firstNonEmpty(payload.Tag, payload.PushData.Tag)}
 
-	var repositoryName string
-	if json.Unmarshal(payload.Repository, &repositoryName) != nil {
-		var object struct {
-			RepoName string `json:"repo_name"`
-		}
-
-		_ = json.Unmarshal(payload.Repository, &object)
-		repositoryName = object.RepoName
-	}
+	name := repositoryName(payload.Repository)
 
 	switch {
-	case repositoryName != "":
-		event.Repository = repositoryName
+	case name != "":
+		event.Repository = name
 	case payload.EventData.Repository.RepoFullName != "":
 		event.Repository = payload.EventData.Repository.RepoFullName
 
@@ -316,6 +316,22 @@ func ParsePayload(body []byte) (PushEvent, error) {
 	}
 
 	return event, nil
+}
+
+// repositoryName reads the "repository" field of a payload, which is either
+// the name itself or a Docker Hub object that holds it in "repo_name".
+func repositoryName(raw json.RawMessage) string {
+	var name string
+	if json.Unmarshal(raw, &name) != nil {
+		var object struct {
+			RepoName string `json:"repo_name"`
+		}
+
+		_ = json.Unmarshal(raw, &object)
+		name = object.RepoName
+	}
+
+	return name
 }
 
 func firstNonEmpty(values ...string) string {

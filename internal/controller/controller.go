@@ -28,6 +28,8 @@ const (
 	maxConcurrentChecks = 8
 	// triggerQueue is how many webhook-triggered checks may wait.
 	triggerQueue = 16
+	// flushTimeout bounds the final save of the state on shutdown.
+	flushTimeout = 5 * time.Second
 )
 
 type RegistryNotFoundError struct {
@@ -198,7 +200,7 @@ func (c *Controller) Start(ctx context.Context) error {
 			c.watchers.Wait()
 
 			// ctx is already cancelled; the final save must not be.
-			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
 			if err := c.store.Flush(flushCtx); err != nil {
 				c.logger.Error("Could not save state", slog.String("error", err.Error()))
 			}
@@ -236,11 +238,32 @@ func (c *Controller) checkAndUpdate(ctx context.Context, filter string) {
 
 	matching = c.resolveTags(ctx, matching)
 
+	order, groups := groupByImage(matching)
+	failures := c.checkGroups(ctx, order, groups)
+
+	if err := c.store.Flush(ctx); err != nil {
+		c.logger.Error("Could not save state", slog.String("error", err.Error()))
+	}
+
+	result := "ok"
+	if failures > 0 {
+		result = "error"
+	}
+
+	c.metrics.Checks.Inc(result)
+	c.metrics.CheckDuration.Observe(time.Since(started).Seconds())
+	c.metrics.LastCheck.Set(float64(time.Now().Unix()))
+	c.ready.Store(true)
+}
+
+// groupByImage groups targets by the image they track, and returns the image
+// keys in the order they first appear.
+func groupByImage(targets []target) ([]string, map[string][]target) {
 	groups := make(map[string][]target)
 
 	var order []string
 
-	for _, t := range matching {
+	for _, t := range targets {
 		key := t.image.Key()
 		if _, seen := groups[key]; !seen {
 			order = append(order, key)
@@ -249,6 +272,12 @@ func (c *Controller) checkAndUpdate(ctx context.Context, filter string) {
 		groups[key] = append(groups[key], t)
 	}
 
+	return order, groups
+}
+
+// checkGroups checks every image in order, at most maxConcurrentChecks at a
+// time, and returns how many checks failed.
+func (c *Controller) checkGroups(ctx context.Context, order []string, groups map[string][]target) int64 {
 	var (
 		wg       sync.WaitGroup
 		failures atomic.Int64
@@ -276,19 +305,7 @@ func (c *Controller) checkAndUpdate(ctx context.Context, filter string) {
 
 	wg.Wait()
 
-	if err := c.store.Flush(ctx); err != nil {
-		c.logger.Error("Could not save state", slog.String("error", err.Error()))
-	}
-
-	result := "ok"
-	if failures.Load() > 0 {
-		result = "error"
-	}
-
-	c.metrics.Checks.Inc(result)
-	c.metrics.CheckDuration.Observe(time.Since(started).Seconds())
-	c.metrics.LastCheck.Set(float64(time.Now().Unix()))
-	c.ready.Store(true)
+	return failures.Load()
 }
 
 // pullAuthCache remembers, for one cycle, what each namespace's pull secrets
@@ -321,52 +338,7 @@ func (c *Controller) collectTargets(ctx context.Context) []target {
 	cache := pullAuthCache{}
 
 	for _, workload := range workloads {
-		opts, err := policy.Parse(workload.Annotations)
-		if err != nil {
-			c.logger.Warn("Ignoring workload with invalid annotations",
-				slog.String("workload", workload.Ref.String()),
-				slog.String("error", err.Error()),
-			)
-
-			continue
-		}
-
-		c.warnUnknownContainers(workload, opts)
-
-		for _, container := range workload.Containers {
-			if !opts.Watches(container.Name) {
-				continue
-			}
-
-			ref, err := imageref.Parse(container.Image)
-			if err != nil {
-				c.logger.Warn("Ignoring container with unparseable image",
-					slog.String("workload", workload.Ref.String()),
-					slog.String("container", container.Name),
-					slog.String("image", container.Image),
-				)
-
-				continue
-			}
-
-			if ref.Digest != "" {
-				c.logger.Debug("Ignoring container pinned to a digest",
-					slog.String("workload", workload.Ref.String()),
-					slog.String("container", container.Name),
-				)
-
-				continue
-			}
-
-			t := target{
-				workload:  workload.Ref,
-				container: container.Name,
-				image:     ref,
-				spec:      container.Image,
-				auth:      c.authFor(ctx, workload, ref, cache),
-				opts:      opts,
-			}
-
+		for _, t := range c.workloadTargets(ctx, workload, cache) {
 			if _, duplicate := seen[t.key()]; duplicate {
 				continue
 			}
@@ -379,11 +351,66 @@ func (c *Controller) collectTargets(ctx context.Context) []target {
 	return targets
 }
 
+// workloadTargets builds a target for every container of a discovered workload
+// that its annotations watch.
+func (c *Controller) workloadTargets(ctx context.Context, workload k8s.Workload, cache pullAuthCache) []target {
+	opts, err := policy.Parse(workload.Annotations)
+	if err != nil {
+		c.logger.Warn("Ignoring workload with invalid annotations",
+			slog.String("workload", workload.String()),
+			slog.String("error", err.Error()),
+		)
+
+		return nil
+	}
+
+	c.warnUnknownContainers(workload, opts)
+
+	var targets []target
+
+	for _, container := range workload.Containers {
+		if !opts.Watches(container.Name) {
+			continue
+		}
+
+		ref, err := imageref.Parse(container.Image)
+		if err != nil {
+			c.logger.Warn("Ignoring container with unparseable image",
+				slog.String("workload", workload.String()),
+				slog.String("container", container.Name),
+				slog.String("image", container.Image),
+			)
+
+			continue
+		}
+
+		if ref.Digest != "" {
+			c.logger.Debug("Ignoring container pinned to a digest",
+				slog.String("workload", workload.String()),
+				slog.String("container", container.Name),
+			)
+
+			continue
+		}
+
+		targets = append(targets, target{
+			workload:  workload.Ref,
+			container: container.Name,
+			image:     ref,
+			spec:      container.Image,
+			auth:      c.authFor(ctx, workload, ref, cache),
+			opts:      opts,
+		})
+	}
+
+	return targets
+}
+
 func (c *Controller) warnUnknownContainers(workload k8s.Workload, opts policy.Options) {
 	for _, name := range opts.Containers {
 		if _, err := workload.Container(name); err != nil {
 			c.logger.Warn("Annotation names a container the workload does not have",
-				slog.String("workload", workload.Ref.String()),
+				slog.String("workload", workload.String()),
 				slog.String("container", name),
 			)
 		}
@@ -460,14 +487,14 @@ func (c *Controller) authFor(
 		return auth
 	}
 
-	auth := authn.Authenticator(authn.Anonymous)
+	auth := authn.Anonymous
 
 	creds, found, err := c.cluster.PullSecretAuth(ctx, workload.Namespace, workload.PullSecrets, ref.Registry)
 
 	switch {
 	case err != nil:
 		c.logger.Warn("Could not read imagePullSecrets, trying anonymously",
-			slog.String("workload", workload.Ref.String()),
+			slog.String("workload", workload.String()),
 			slog.String("error", err.Error()),
 		)
 	case found:
@@ -672,27 +699,7 @@ func (c *Controller) syncTarget(ctx context.Context, t target, registryDigest st
 		return
 	}
 
-	if container.ImagePullPolicy != corev1.PullAlways {
-		// Restarting would just start the cached image again, every cycle.
-		if t.opts.TracksTags() {
-			c.logger.Debug("Not checking digest, imagePullPolicy is not Always", slog.String("container", key))
-		} else {
-			c.logger.Warn("Skipping workload",
-				slog.String("workload", t.workload.String()),
-				slog.String("container", t.container),
-				slog.String("reason", k8s.ErrImagePullPolicyNotAlways.Error()),
-			)
-		}
-
-		return
-	}
-
-	if done, message, err := c.cluster.RolloutStatus(ctx, t.workload); err != nil || !done {
-		c.logger.Debug("Skipping workload, a rollout is in progress or has failed",
-			slog.String("workload", t.workload.String()),
-			slog.String("status", message),
-		)
-
+	if !c.pullsAlways(t, container.ImagePullPolicy) || !c.rolloutSettled(ctx, t) {
 		return
 	}
 
@@ -717,6 +724,61 @@ func (c *Controller) syncTarget(ctx context.Context, t target, registryDigest st
 	}
 
 	c.restart(ctx, t, imageIDs[0], registryDigest)
+}
+
+// pullsAlways reports whether a restart pulls the image again, which needs the
+// imagePullPolicy Always, and logs why the target is skipped when it does not.
+func (c *Controller) pullsAlways(t target, pullPolicy corev1.PullPolicy) bool {
+	if pullPolicy == corev1.PullAlways {
+		return true
+	}
+
+	// Restarting would just start the cached image again, every cycle.
+	if t.opts.TracksTags() {
+		c.logger.Debug("Not checking digest, imagePullPolicy is not Always", slog.String("container", t.key()))
+	} else {
+		c.logger.Warn("Skipping workload",
+			slog.String("workload", t.workload.String()),
+			slog.String("container", t.container),
+			slog.String("reason", k8s.ErrImagePullPolicyNotAlways.Error()),
+		)
+	}
+
+	return false
+}
+
+// rolloutSettled reports whether the workload may be restarted: no rollout is in
+// progress. A failed rollout does not block a restart, because a new digest is
+// how a fix for the failed image arrives; only the rollout of the same digest is
+// not repeated, and syncTarget checks that before.
+func (c *Controller) rolloutSettled(ctx context.Context, t target) bool {
+	done, message, err := c.cluster.RolloutStatus(ctx, t.workload)
+
+	switch {
+	case errors.Is(err, k8s.ErrRolloutFailed):
+		c.logger.Warn("The last rollout failed, checking the digest anyway",
+			slog.String("workload", t.workload.String()),
+			slog.String("reason", err.Error()),
+		)
+
+		return true
+	case err != nil:
+		c.logger.Warn("Skipping workload, its rollout status is unavailable",
+			slog.String("workload", t.workload.String()),
+			slog.String("reason", err.Error()),
+		)
+
+		return false
+	case !done:
+		c.logger.Debug("Skipping workload, a rollout is in progress",
+			slog.String("workload", t.workload.String()),
+			slog.String("status", message),
+		)
+
+		return false
+	default:
+		return true
+	}
 }
 
 func (c *Controller) restart(ctx context.Context, t target, runningImageID, registryDigest string) {
@@ -782,10 +844,7 @@ func (c *Controller) watchRollout(ctx context.Context, t target, plan *rollback)
 	c.watching[key] = struct{}{}
 	c.mu.Unlock()
 
-	c.watchers.Add(1)
-
-	go func() {
-		defer c.watchers.Done()
+	c.watchers.Go(func() {
 		defer func() {
 			c.mu.Lock()
 			delete(c.watching, key)
@@ -804,7 +863,7 @@ func (c *Controller) watchRollout(ctx context.Context, t target, plan *rollback)
 		default:
 			c.rolloutFailed(ctx, t, plan, err)
 		}
-	}()
+	})
 }
 
 func (c *Controller) rolloutFailed(ctx context.Context, t target, plan *rollback, cause error) {

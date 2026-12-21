@@ -57,7 +57,7 @@ func Provide(cfg Config, logger *slog.Logger) (*Client, error) {
 
 func fromDeployment(obj *appsv1.Deployment) Workload {
 	return Workload{
-		Ref:         Ref{Kind: KindDeployment, Namespace: obj.Namespace, Name: obj.Name},
+		Kind: KindDeployment, Namespace: obj.Namespace, Name: obj.Name,
 		Labels:      obj.Labels,
 		Annotations: obj.Annotations,
 		Selector:    obj.Spec.Selector,
@@ -68,7 +68,7 @@ func fromDeployment(obj *appsv1.Deployment) Workload {
 
 func fromStatefulSet(obj *appsv1.StatefulSet) Workload {
 	return Workload{
-		Ref:         Ref{Kind: KindStatefulSet, Namespace: obj.Namespace, Name: obj.Name},
+		Kind: KindStatefulSet, Namespace: obj.Namespace, Name: obj.Name,
 		Labels:      obj.Labels,
 		Annotations: obj.Annotations,
 		Selector:    obj.Spec.Selector,
@@ -79,7 +79,7 @@ func fromStatefulSet(obj *appsv1.StatefulSet) Workload {
 
 func fromDaemonSet(obj *appsv1.DaemonSet) Workload {
 	return Workload{
-		Ref:         Ref{Kind: KindDaemonSet, Namespace: obj.Namespace, Name: obj.Name},
+		Kind: KindDaemonSet, Namespace: obj.Namespace, Name: obj.Name,
 		Labels:      obj.Labels,
 		Annotations: obj.Annotations,
 		Selector:    obj.Spec.Selector,
@@ -101,21 +101,24 @@ func secretNames(refs []corev1.LocalObjectReference) []string {
 func (c *Client) Get(ctx context.Context, ref Ref) (Workload, error) {
 	switch ref.Kind {
 	case KindDeployment:
-		obj, err := c.clientset.AppsV1().Deployments(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // the default options.
+		obj, err := c.clientset.AppsV1().Deployments(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return Workload{}, fmt.Errorf("failed to get %s: %w", ref, err)
 		}
 
 		return fromDeployment(obj), nil
 	case KindStatefulSet:
-		obj, err := c.clientset.AppsV1().StatefulSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // the default options.
+		obj, err := c.clientset.AppsV1().StatefulSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return Workload{}, fmt.Errorf("failed to get %s: %w", ref, err)
 		}
 
 		return fromStatefulSet(obj), nil
 	case KindDaemonSet:
-		obj, err := c.clientset.AppsV1().DaemonSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // the default options.
+		obj, err := c.clientset.AppsV1().DaemonSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return Workload{}, fmt.Errorf("failed to get %s: %w", ref, err)
 		}
@@ -143,35 +146,12 @@ func (c *Client) ListWatched(ctx context.Context, namespaces []string, labelKey 
 	)
 
 	for _, namespace := range namespaces {
-		deployments, err := c.clientset.AppsV1().Deployments(namespace).List(ctx, options)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("listing deployments in %q: %w", namespace, err))
-		} else {
-			for i := range deployments.Items {
-				out = append(out, fromDeployment(&deployments.Items[i]))
-			}
-		}
-
-		statefulSets, err := c.clientset.AppsV1().StatefulSets(namespace).List(ctx, options)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("listing statefulsets in %q: %w", namespace, err))
-		} else {
-			for i := range statefulSets.Items {
-				out = append(out, fromStatefulSet(&statefulSets.Items[i]))
-			}
-		}
-
-		daemonSets, err := c.clientset.AppsV1().DaemonSets(namespace).List(ctx, options)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("listing daemonsets in %q: %w", namespace, err))
-		} else {
-			for i := range daemonSets.Items {
-				out = append(out, fromDaemonSet(&daemonSets.Items[i]))
-			}
-		}
+		workloads, namespaceFailures := c.listNamespace(ctx, namespace, options)
+		out = append(out, workloads...)
+		failures = append(failures, namespaceFailures...)
 	}
 
-	if len(failures) == 3*len(namespaces) {
+	if len(failures) == kindCount*len(namespaces) {
 		// Nothing could be listed at all: that is an error, not an empty cluster.
 		return nil, errors.Join(failures...)
 	}
@@ -181,62 +161,6 @@ func (c *Client) ListWatched(ctx context.Context, namespaces []string, labelKey 
 	}
 
 	return out, nil
-}
-
-// mutate fetches the workload's object, applies change to its pod template and
-// updates it, using the right typed API for the kind.
-func (c *Client) mutate(ctx context.Context, ref Ref, change func(template *corev1.PodTemplateSpec) error) error {
-	switch ref.Kind {
-	case KindDeployment:
-		api := c.clientset.AppsV1().Deployments(ref.Namespace)
-
-		obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
-		if err != nil {
-			return fmt.Errorf("failed to get %s: %w", ref, err)
-		}
-
-		if err := change(&obj.Spec.Template); err != nil {
-			return err
-		}
-
-		if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
-			return fmt.Errorf("failed to update %s: %w", ref, err)
-		}
-	case KindStatefulSet:
-		api := c.clientset.AppsV1().StatefulSets(ref.Namespace)
-
-		obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
-		if err != nil {
-			return fmt.Errorf("failed to get %s: %w", ref, err)
-		}
-
-		if err := change(&obj.Spec.Template); err != nil {
-			return err
-		}
-
-		if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
-			return fmt.Errorf("failed to update %s: %w", ref, err)
-		}
-	case KindDaemonSet:
-		api := c.clientset.AppsV1().DaemonSets(ref.Namespace)
-
-		obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
-		if err != nil {
-			return fmt.Errorf("failed to get %s: %w", ref, err)
-		}
-
-		if err := change(&obj.Spec.Template); err != nil {
-			return err
-		}
-
-		if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
-			return fmt.Errorf("failed to update %s: %w", ref, err)
-		}
-	default:
-		return fmt.Errorf("%w: %q", ErrUnsupportedKind, ref.Kind)
-	}
-
-	return nil
 }
 
 // RolloutRestart does what `kubectl rollout restart` does: it stamps the pod
@@ -321,14 +245,16 @@ func isPodReady(pod *corev1.Pod) bool {
 func (c *Client) RolloutStatus(ctx context.Context, ref Ref) (bool, string, error) {
 	switch ref.Kind {
 	case KindDeployment:
-		obj, err := c.clientset.AppsV1().Deployments(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // the default options.
+		obj, err := c.clientset.AppsV1().Deployments(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return false, "", fmt.Errorf("failed to get %s: %w", ref, err)
 		}
 
 		return deploymentStatus(obj)
 	case KindStatefulSet:
-		obj, err := c.clientset.AppsV1().StatefulSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // the default options.
+		obj, err := c.clientset.AppsV1().StatefulSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return false, "", fmt.Errorf("failed to get %s: %w", ref, err)
 		}
@@ -337,7 +263,8 @@ func (c *Client) RolloutStatus(ctx context.Context, ref Ref) (bool, string, erro
 
 		return done, message, nil
 	case KindDaemonSet:
-		obj, err := c.clientset.AppsV1().DaemonSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // the default options.
+		obj, err := c.clientset.AppsV1().DaemonSets(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return false, "", fmt.Errorf("failed to get %s: %w", ref, err)
 		}
@@ -350,6 +277,12 @@ func (c *Client) RolloutStatus(ctx context.Context, ref Ref) (bool, string, erro
 	}
 }
 
+// Rollout messages that every workload kind reports.
+const (
+	specNotObserved = "waiting for the new spec to be observed"
+	rolloutComplete = "complete"
+)
+
 func deploymentStatus(obj *appsv1.Deployment) (bool, string, error) {
 	for _, condition := range obj.Status.Conditions {
 		if condition.Type == appsv1.DeploymentProgressing && condition.Reason == "ProgressDeadlineExceeded" {
@@ -357,22 +290,23 @@ func deploymentStatus(obj *appsv1.Deployment) (bool, string, error) {
 		}
 	}
 
-	replicas := int32(1)
-	if obj.Spec.Replicas != nil {
-		replicas = *obj.Spec.Replicas
-	}
+	replicas := desiredReplicas(obj.Spec.Replicas)
 
 	switch {
 	case obj.Generation > obj.Status.ObservedGeneration:
-		return false, "waiting for the new spec to be observed", nil
+		return false, specNotObserved, nil
 	case obj.Status.UpdatedReplicas < replicas:
 		return false, fmt.Sprintf("%d of %d replicas updated", obj.Status.UpdatedReplicas, replicas), nil
 	case obj.Status.Replicas > obj.Status.UpdatedReplicas:
-		return false, fmt.Sprintf("%d old replicas pending termination", obj.Status.Replicas-obj.Status.UpdatedReplicas), nil
+		return false, fmt.Sprintf(
+			"%d old replicas pending termination", obj.Status.Replicas-obj.Status.UpdatedReplicas,
+		), nil
 	case obj.Status.AvailableReplicas < obj.Status.UpdatedReplicas:
-		return false, fmt.Sprintf("%d of %d updated replicas available", obj.Status.AvailableReplicas, obj.Status.UpdatedReplicas), nil
+		return false, fmt.Sprintf(
+			"%d of %d updated replicas available", obj.Status.AvailableReplicas, obj.Status.UpdatedReplicas,
+		), nil
 	default:
-		return true, "complete", nil
+		return true, rolloutComplete, nil
 	}
 }
 
@@ -381,23 +315,43 @@ func statefulSetStatus(obj *appsv1.StatefulSet) (bool, string) {
 		return true, "updateStrategy is OnDelete; pods are replaced manually"
 	}
 
-	replicas := int32(1)
-	if obj.Spec.Replicas != nil {
-		replicas = *obj.Spec.Replicas
-	}
+	replicas := desiredReplicas(obj.Spec.Replicas)
+	partition := statefulSetPartition(obj)
 
 	switch {
 	case obj.Generation > obj.Status.ObservedGeneration:
-		return false, "waiting for the new spec to be observed"
-	case obj.Status.UpdatedReplicas < replicas:
-		return false, fmt.Sprintf("%d of %d replicas updated", obj.Status.UpdatedReplicas, replicas)
+		return false, specNotObserved
+	case obj.Status.UpdatedReplicas < replicas-partition:
+		return false, fmt.Sprintf("%d of %d replicas updated", obj.Status.UpdatedReplicas, replicas-partition)
 	case obj.Status.ReadyReplicas < replicas:
 		return false, fmt.Sprintf("%d of %d replicas ready", obj.Status.ReadyReplicas, replicas)
+	case partition > 0:
+		return true, "partitioned rollout complete"
 	case obj.Status.UpdateRevision != obj.Status.CurrentRevision:
 		return false, "waiting for the update revision to become current"
 	default:
-		return true, "complete"
+		return true, rolloutComplete
 	}
+}
+
+// desiredReplicas reads the replicas of a workload spec, which default to one.
+func desiredReplicas(replicas *int32) int32 {
+	if replicas == nil {
+		return 1
+	}
+
+	return *replicas
+}
+
+// statefulSetPartition returns the partition of a rolling update, or zero.
+// With a partition only the pods from the partition up are updated, and the
+// update revision never becomes current, as `kubectl rollout status` reads it.
+func statefulSetPartition(obj *appsv1.StatefulSet) int32 {
+	if rolling := obj.Spec.UpdateStrategy.RollingUpdate; rolling != nil && rolling.Partition != nil {
+		return *rolling.Partition
+	}
+
+	return 0
 }
 
 func daemonSetStatus(obj *appsv1.DaemonSet) (bool, string) {
@@ -409,13 +363,13 @@ func daemonSetStatus(obj *appsv1.DaemonSet) (bool, string) {
 
 	switch {
 	case obj.Generation > obj.Status.ObservedGeneration:
-		return false, "waiting for the new spec to be observed"
+		return false, specNotObserved
 	case obj.Status.UpdatedNumberScheduled < desired:
 		return false, fmt.Sprintf("%d of %d nodes updated", obj.Status.UpdatedNumberScheduled, desired)
 	case obj.Status.NumberAvailable < desired:
 		return false, fmt.Sprintf("%d of %d updated pods available", obj.Status.NumberAvailable, desired)
 	default:
-		return true, "complete"
+		return true, rolloutComplete
 	}
 }
 
@@ -441,7 +395,10 @@ func (c *Client) WaitRollout(ctx context.Context, ref Ref, timeout time.Duration
 			return err
 		case err != nil:
 			// A transient API error should not fail the rollout; keep waiting.
-			c.logger.Debug("Rollout status unavailable", slog.String("workload", ref.String()), slog.String("error", err.Error()))
+			c.logger.Debug("Rollout status unavailable",
+				slog.String("workload", ref.String()),
+				slog.String("error", err.Error()),
+			)
 		case done:
 			return nil
 		default:
@@ -470,12 +427,14 @@ func (c *Client) PullSecretAuth(
 	for _, name := range secretNames {
 		secret, err := c.clientset.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{}) //nolint:exhaustruct_v5
 		if err != nil {
-			return dockerconfig.Credentials{}, false, fmt.Errorf("failed to get pull secret %s/%s: %w", namespace, name, err)
+			return dockerconfig.Credentials{Username: "", Password: ""}, false,
+				fmt.Errorf("failed to get pull secret %s/%s: %w", namespace, name, err)
 		}
 
 		creds, found, err := dockerconfig.Find(secret.Data[corev1.DockerConfigJsonKey], registryHost)
 		if err != nil {
-			return dockerconfig.Credentials{}, false, fmt.Errorf("pull secret %s/%s: %w", namespace, name, err)
+			return dockerconfig.Credentials{Username: "", Password: ""}, false,
+				fmt.Errorf("pull secret %s/%s: %w", namespace, name, err)
 		}
 
 		if found {
@@ -483,5 +442,97 @@ func (c *Client) PullSecretAuth(
 		}
 	}
 
-	return dockerconfig.Credentials{}, false, nil
+	return dockerconfig.Credentials{Username: "", Password: ""}, false, nil
+}
+
+// kindCount is the number of workload kinds that listNamespace lists.
+const kindCount = 3
+
+// listNamespace lists the workloads of every supported kind in one namespace.
+// It returns one failure for each kind that could not be listed.
+func (c *Client) listNamespace(
+	ctx context.Context, namespace string, options metav1.ListOptions,
+) ([]Workload, []error) {
+	var (
+		out      []Workload
+		failures []error
+	)
+
+	deployments, err := c.clientset.AppsV1().Deployments(namespace).List(ctx, options)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("listing deployments in %q: %w", namespace, err))
+	} else {
+		for i := range deployments.Items {
+			out = append(out, fromDeployment(&deployments.Items[i]))
+		}
+	}
+
+	statefulSets, err := c.clientset.AppsV1().StatefulSets(namespace).List(ctx, options)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("listing statefulsets in %q: %w", namespace, err))
+	} else {
+		for i := range statefulSets.Items {
+			out = append(out, fromStatefulSet(&statefulSets.Items[i]))
+		}
+	}
+
+	daemonSets, err := c.clientset.AppsV1().DaemonSets(namespace).List(ctx, options)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("listing daemonsets in %q: %w", namespace, err))
+	} else {
+		for i := range daemonSets.Items {
+			out = append(out, fromDaemonSet(&daemonSets.Items[i]))
+		}
+	}
+
+	return out, failures
+}
+
+// mutate fetches the workload's object, applies change to its pod template and
+// updates it, using the right typed API for the kind.
+func (c *Client) mutate(ctx context.Context, ref Ref, change func(template *corev1.PodTemplateSpec) error) error {
+	switch ref.Kind {
+	case KindDeployment:
+		return mutateObject(ctx, c.clientset.AppsV1().Deployments(ref.Namespace), ref,
+			func(obj *appsv1.Deployment) *corev1.PodTemplateSpec { return &obj.Spec.Template }, change)
+	case KindStatefulSet:
+		return mutateObject(ctx, c.clientset.AppsV1().StatefulSets(ref.Namespace), ref,
+			func(obj *appsv1.StatefulSet) *corev1.PodTemplateSpec { return &obj.Spec.Template }, change)
+	case KindDaemonSet:
+		return mutateObject(ctx, c.clientset.AppsV1().DaemonSets(ref.Namespace), ref,
+			func(obj *appsv1.DaemonSet) *corev1.PodTemplateSpec { return &obj.Spec.Template }, change)
+	default:
+		return fmt.Errorf("%w: %q", ErrUnsupportedKind, ref.Kind)
+	}
+}
+
+// workloadAPI is the part of a typed workload client that mutateObject uses.
+type workloadAPI[T any] interface {
+	Get(ctx context.Context, name string, options metav1.GetOptions) (T, error)
+	Update(ctx context.Context, obj T, options metav1.UpdateOptions) (T, error)
+}
+
+// mutateObject gets the object of ref through api, applies change to the pod
+// template that template points at, and updates the object.
+func mutateObject[T any](
+	ctx context.Context,
+	api workloadAPI[T],
+	ref Ref,
+	template func(obj T) *corev1.PodTemplateSpec,
+	change func(template *corev1.PodTemplateSpec) error,
+) error {
+	obj, err := api.Get(ctx, ref.Name, metav1.GetOptions{}) //nolint:exhaustruct_v5
+	if err != nil {
+		return fmt.Errorf("failed to get %s: %w", ref, err)
+	}
+
+	if err := change(template(obj)); err != nil {
+		return err
+	}
+
+	if _, err := api.Update(ctx, obj, metav1.UpdateOptions{}); err != nil { //nolint:exhaustruct_v5
+		return fmt.Errorf("failed to update %s: %w", ref, err)
+	}
+
+	return nil
 }

@@ -45,8 +45,6 @@ const (
 	Failed EventType = "failed"
 )
 
-var allEvents = []EventType{Restarted, TagUpdated, RolloutSucceeded, RolloutFailed, RolledBack, Failed}
-
 // Event is one thing worth telling people about.
 type Event struct {
 	Type      EventType `json:"type"`
@@ -83,7 +81,7 @@ func (e Event) Text() string {
 	case RolledBack:
 		text = fmt.Sprintf("Rolled back %s to %s", target, e.To)
 	case Failed:
-		text = fmt.Sprintf("Could not update %s", target)
+		text = "Could not update " + target
 	default:
 		text = fmt.Sprintf("%s: %s", e.Type, target)
 	}
@@ -99,10 +97,13 @@ func (e Event) Text() string {
 	return text
 }
 
+// shortDigestLength is how many hex characters of a digest a message shows.
+const shortDigestLength = 12
+
 func short(digest string) string {
 	digest = strings.TrimPrefix(digest, "sha256:")
-	if len(digest) > 12 {
-		return digest[:12]
+	if len(digest) > shortDigestLength {
+		return digest[:shortDigestLength]
 	}
 
 	if digest == "" {
@@ -150,11 +151,14 @@ type target struct {
 
 const sendTimeout = 10 * time.Second
 
+// errorBodyLimit is how many bytes of an error response go into the error.
+const errorBodyLimit = 512
+
 // New builds a Notifier from the configuration. Environment variables in URLs
 // and tokens ("${SLACK_URL}") are expanded here, so secrets can stay out of
 // config.toml.
 func New(cfg Config, logger *slog.Logger) (*Notifier, error) {
-	client := &http.Client{Timeout: sendTimeout}
+	client := &http.Client{Timeout: sendTimeout} //nolint:exhaustruct_v5
 	notifier := &Notifier{targets: nil, logger: logger, wg: sync.WaitGroup{}}
 
 	for i, channel := range cfg.Channels {
@@ -215,11 +219,7 @@ func (n *Notifier) Notify(ctx context.Context, event Event) {
 			continue
 		}
 
-		n.wg.Add(1)
-
-		go func() {
-			defer n.wg.Done()
-
+		n.wg.Go(func() {
 			// Detach from the caller's cancellation: a shutdown should still
 			// get its "rollout failed" message out, but not hang forever.
 			sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
@@ -232,7 +232,7 @@ func (n *Notifier) Notify(ctx context.Context, event Event) {
 					slog.String("error", err.Error()),
 				)
 			}
-		}()
+		})
 	}
 }
 
@@ -245,7 +245,9 @@ func (n *Notifier) Wait() {
 }
 
 // AllEvents lists every event type, for documentation and validation.
-func AllEvents() []EventType { return slices.Clone(allEvents) }
+func AllEvents() []EventType {
+	return []EventType{Restarted, TagUpdated, RolloutSucceeded, RolloutFailed, RolledBack, Failed}
+}
 
 func post(ctx context.Context, client *http.Client, endpoint string, payload any) error {
 	body, err := json.Marshal(payload)
@@ -268,7 +270,7 @@ func post(ctx context.Context, client *http.Client, endpoint string, payload any
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyLimit))
 
 		return fmt.Errorf("%w: %s: %s", ErrStatus, resp.Status, strings.TrimSpace(string(detail)))
 	}
@@ -306,6 +308,7 @@ type webhook struct {
 func (w *webhook) Send(ctx context.Context, event Event) error {
 	return post(ctx, w.client, w.url, struct {
 		Event
+
 		Message string `json:"message"`
 	}{Event: event, Message: event.Text()})
 }

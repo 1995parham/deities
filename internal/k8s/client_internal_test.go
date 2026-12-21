@@ -3,7 +3,6 @@ package k8s
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"testing"
 	"time"
@@ -18,29 +17,39 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+// Names that the tests use many times.
+const (
+	prodNamespace = "prod"
+	pullSecret    = "regcred"
+	appContainer  = "app"
+	agentName     = "agent"
+	webName       = "web"
+)
+
 func newTestClient(objects ...runtime.Object) *Client {
-	return NewClientWith(fake.NewClientset(objects...), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return NewClientWith(fake.NewClientset(objects...), slog.New(slog.DiscardHandler))
 }
 
 func selector() *metav1.LabelSelector {
-	return &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}} //nolint:exhaustruct_v5
+	return &metav1.LabelSelector{MatchLabels: map[string]string{"app": webName}} //nolint:exhaustruct_v5
 }
 
-func deployment(namespace, name string, labels map[string]string) *appsv1.Deployment {
+// deployment returns a Deployment in the prod namespace.
+func deployment(name string, labels map[string]string) *appsv1.Deployment {
 	replicas := int32(2)
 
 	return &appsv1.Deployment{ //nolint:exhaustruct_v5
-		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: labels}, //nolint:exhaustruct_v5
+		Namespace: prodNamespace, Name: name, Labels: labels, //nolint:exhaustruct_v5
 		Spec: appsv1.DeploymentSpec{ //nolint:exhaustruct_v5
 			Replicas: &replicas,
 			Selector: selector(),
 			Template: corev1.PodTemplateSpec{ //nolint:exhaustruct_v5
 				Spec: corev1.PodSpec{ //nolint:exhaustruct_v5
 					Containers: []corev1.Container{ //nolint:exhaustruct_v5
-						{Name: "app", Image: "ghcr.io/me/app:1.0.0", ImagePullPolicy: corev1.PullAlways},
-						{Name: "proxy", Image: "envoy:1"},
+						{Name: appContainer, Image: "ghcr.io/me/app:1.0.0", ImagePullPolicy: corev1.PullAlways}, //nolint:exhaustruct_v5
+						{Name: "proxy", Image: "envoy:1"}, //nolint:exhaustruct_v5
 					},
-					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "regcred"}},
+					ImagePullSecrets: []corev1.LocalObjectReference{{Name: pullSecret}},
 				},
 			},
 		},
@@ -70,10 +79,10 @@ func TestListWatchedFindsEveryKindByLabel(t *testing.T) {
 	watched := map[string]string{"deities.io/watch": "true"}
 
 	client := newTestClient(
-		deployment("prod", "web", watched),
-		deployment("prod", "ignored", nil),
-		&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "db", Labels: watched}},         //nolint:exhaustruct_v5
-		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "agent", Labels: watched}}, //nolint:exhaustruct_v5
+		deployment(webName, watched),
+		deployment("ignored", nil),
+		&appsv1.StatefulSet{Namespace: prodNamespace, Name: "db", Labels: watched},    //nolint:exhaustruct_v5
+		&appsv1.DaemonSet{Namespace: "kube-system", Name: agentName, Labels: watched}, //nolint:exhaustruct_v5
 	)
 
 	all, err := client.ListWatched(t.Context(), nil, "deities.io/watch")
@@ -85,12 +94,12 @@ func TestListWatchedFindsEveryKindByLabel(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t, []Ref{
-		{Kind: KindDeployment, Namespace: "prod", Name: "web"},
-		{Kind: KindStatefulSet, Namespace: "prod", Name: "db"},
-		{Kind: KindDaemonSet, Namespace: "kube-system", Name: "agent"},
+		{Kind: KindDeployment, Namespace: prodNamespace, Name: webName},
+		{Kind: KindStatefulSet, Namespace: prodNamespace, Name: "db"},
+		{Kind: KindDaemonSet, Namespace: "kube-system", Name: agentName},
 	}, refs)
 
-	onlyProd, err := client.ListWatched(t.Context(), []string{"prod"}, "deities.io/watch")
+	onlyProd, err := client.ListWatched(t.Context(), []string{prodNamespace}, "deities.io/watch")
 	require.NoError(t, err)
 	assert.Len(t, onlyProd, 2)
 }
@@ -98,33 +107,34 @@ func TestListWatchedFindsEveryKindByLabel(t *testing.T) {
 func TestGetExposesContainersAndPullSecrets(t *testing.T) {
 	t.Parallel()
 
-	client := newTestClient(deployment("prod", "web", nil))
-	ref := Ref{Kind: KindDeployment, Namespace: "prod", Name: "web"}
+	client := newTestClient(deployment(webName, nil))
+	ref := Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: webName}
 
 	workload, err := client.Get(t.Context(), ref)
 	require.NoError(t, err)
 
-	container, err := workload.Container("app")
+	container, err := workload.Container(appContainer)
 	require.NoError(t, err)
 	assert.Equal(t, "ghcr.io/me/app:1.0.0", container.Image)
-	assert.Equal(t, []string{"regcred"}, workload.PullSecrets)
+	assert.Equal(t, []string{pullSecret}, workload.PullSecrets)
 
 	_, err = workload.Container("nope")
 	require.ErrorIs(t, err, ErrContainerNotFound)
 
-	_, err = client.Get(t.Context(), Ref{Kind: KindDeployment, Namespace: "prod", Name: "missing"})
+	_, err = client.Get(t.Context(), Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: "missing"})
 	require.Error(t, err)
 }
 
 func TestRolloutRestartStampsThePodTemplate(t *testing.T) {
 	t.Parallel()
 
-	client := newTestClient(deployment("prod", "web", nil))
-	ref := Ref{Kind: KindDeployment, Namespace: "prod", Name: "web"}
+	client := newTestClient(deployment(webName, nil))
+	ref := Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: webName}
 
 	require.NoError(t, client.RolloutRestart(t.Context(), ref))
 
-	updated, err := client.clientset.AppsV1().Deployments("prod").Get(t.Context(), "web", metav1.GetOptions{}) //nolint:exhaustruct_v5
+	//nolint:exhaustruct_v5 // the default options.
+	updated, err := client.clientset.AppsV1().Deployments(prodNamespace).Get(t.Context(), webName, metav1.GetOptions{})
 	require.NoError(t, err)
 
 	stamp := updated.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"]
@@ -136,16 +146,20 @@ func TestRolloutRestartWorksForEveryKind(t *testing.T) {
 	t.Parallel()
 
 	client := newTestClient(
-		&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "db"}},  //nolint:exhaustruct_v5
-		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "agent"}}, //nolint:exhaustruct_v5
+		&appsv1.StatefulSet{Namespace: prodNamespace, Name: "db"},    //nolint:exhaustruct_v5
+		&appsv1.DaemonSet{Namespace: prodNamespace, Name: agentName}, //nolint:exhaustruct_v5
 	)
 
-	require.NoError(t, client.RolloutRestart(t.Context(), Ref{Kind: KindStatefulSet, Namespace: "prod", Name: "db"}))
-	require.NoError(t, client.RolloutRestart(t.Context(), Ref{Kind: KindDaemonSet, Namespace: "prod", Name: "agent"}))
-	require.ErrorIs(t,
-		client.RolloutRestart(t.Context(), Ref{Kind: "CronJob", Namespace: "prod", Name: "x"}), ErrUnsupportedKind)
+	statefulSet := Ref{Kind: KindStatefulSet, Namespace: prodNamespace, Name: "db"}
+	daemonSet := Ref{Kind: KindDaemonSet, Namespace: prodNamespace, Name: agentName}
 
-	sts, err := client.clientset.AppsV1().StatefulSets("prod").Get(t.Context(), "db", metav1.GetOptions{}) //nolint:exhaustruct_v5
+	require.NoError(t, client.RolloutRestart(t.Context(), statefulSet))
+	require.NoError(t, client.RolloutRestart(t.Context(), daemonSet))
+	require.ErrorIs(t,
+		client.RolloutRestart(t.Context(), Ref{Kind: "CronJob", Namespace: prodNamespace, Name: "x"}), ErrUnsupportedKind)
+
+	//nolint:exhaustruct_v5 // the default options.
+	sts, err := client.clientset.AppsV1().StatefulSets(prodNamespace).Get(t.Context(), "db", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.NotEmpty(t, sts.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"])
 }
@@ -153,15 +167,15 @@ func TestRolloutRestartWorksForEveryKind(t *testing.T) {
 func TestSetContainerImageChangesOnlyThatContainer(t *testing.T) {
 	t.Parallel()
 
-	client := newTestClient(deployment("prod", "web", nil))
-	ref := Ref{Kind: KindDeployment, Namespace: "prod", Name: "web"}
+	client := newTestClient(deployment(webName, nil))
+	ref := Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: webName}
 
 	require.NoError(t, client.SetContainerImage(t.Context(), ref, "app", "ghcr.io/me/app:1.1.0"))
 
 	workload, err := client.Get(t.Context(), ref)
 	require.NoError(t, err)
 
-	app, err := workload.Container("app")
+	app, err := workload.Container(appContainer)
 	require.NoError(t, err)
 	assert.Equal(t, "ghcr.io/me/app:1.1.0", app.Image)
 
@@ -179,12 +193,12 @@ func pod(name string, ready bool, phase corev1.PodPhase, imageID string, deletin
 	}
 
 	pod := &corev1.Pod{ //nolint:exhaustruct_v5
-		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: name, Labels: map[string]string{"app": "web"}}, //nolint:exhaustruct_v5
+		Namespace: prodNamespace, Name: name, Labels: map[string]string{"app": webName}, //nolint:exhaustruct_v5
 		Status: corev1.PodStatus{ //nolint:exhaustruct_v5
 			Phase:      phase,
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: condition}}, //nolint:exhaustruct_v5
 			ContainerStatuses: []corev1.ContainerStatus{ //nolint:exhaustruct_v5
-				{Name: "app", Ready: ready, ImageID: imageID},
+				{Name: appContainer, Ready: ready, ImageID: imageID}, //nolint:exhaustruct_v5
 			},
 		},
 	}
@@ -201,7 +215,7 @@ func TestReadyImageIDsOnlyCountsReadyRunningPods(t *testing.T) {
 	t.Parallel()
 
 	client := newTestClient(
-		deployment("prod", "web", nil),
+		deployment(webName, nil),
 		pod("ready-1", true, corev1.PodRunning, "ghcr.io/me/app@sha256:aaa", false),
 		pod("ready-2", true, corev1.PodRunning, "ghcr.io/me/app@sha256:bbb", false),
 		pod("not-ready", false, corev1.PodRunning, "ghcr.io/me/app@sha256:ccc", false),
@@ -209,25 +223,24 @@ func TestReadyImageIDsOnlyCountsReadyRunningPods(t *testing.T) {
 		pod("terminating", true, corev1.PodRunning, "ghcr.io/me/app@sha256:eee", true),
 	)
 
-	workload, err := client.Get(t.Context(), Ref{Kind: KindDeployment, Namespace: "prod", Name: "web"})
+	workload, err := client.Get(t.Context(), Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: webName})
 	require.NoError(t, err)
 
-	ids, err := client.ReadyImageIDs(t.Context(), workload, "app")
+	ids, err := client.ReadyImageIDs(t.Context(), workload, appContainer)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"ghcr.io/me/app@sha256:aaa", "ghcr.io/me/app@sha256:bbb"}, ids)
 
 	_, err = client.ReadyImageIDs(t.Context(), workload, "proxy")
+
 	var notFound ContainerNotFoundError
 	require.ErrorAs(t, err, &notFound)
 }
-
-func int32p(value int32) *int32 { return &value }
 
 func TestDeploymentStatus(t *testing.T) {
 	t.Parallel()
 
 	build := func(mutate func(d *appsv1.Deployment)) *appsv1.Deployment {
-		d := deployment("prod", "web", nil)
+		d := deployment(webName, nil)
 		d.Generation = 3
 		d.Status = appsv1.DeploymentStatus{ //nolint:exhaustruct_v5
 			ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2,
@@ -254,7 +267,8 @@ func TestDeploymentStatus(t *testing.T) {
 	}
 
 	failed := build(func(d *appsv1.Deployment) {
-		d.Status.Conditions = []appsv1.DeploymentCondition{ //nolint:exhaustruct_v5
+		//nolint:exhaustruct_v5 // only the fields deploymentStatus reads.
+		d.Status.Conditions = []appsv1.DeploymentCondition{
 			{Type: appsv1.DeploymentProgressing, Reason: "ProgressDeadlineExceeded", Message: "deadline"},
 		}
 	})
@@ -266,8 +280,8 @@ func TestStatefulSetAndDaemonSetStatus(t *testing.T) {
 	t.Parallel()
 
 	sts := &appsv1.StatefulSet{ //nolint:exhaustruct_v5
-		ObjectMeta: metav1.ObjectMeta{Generation: 1},            //nolint:exhaustruct_v5
-		Spec:       appsv1.StatefulSetSpec{Replicas: int32p(2)}, //nolint:exhaustruct_v5
+		Generation: 1,                                               //nolint:exhaustruct_v5
+		Spec:       appsv1.StatefulSetSpec{Replicas: new(int32(2))}, //nolint:exhaustruct_v5
 		Status: appsv1.StatefulSetStatus{ //nolint:exhaustruct_v5
 			ObservedGeneration: 1, UpdatedReplicas: 2, ReadyReplicas: 2,
 			CurrentRevision: "r1", UpdateRevision: "r1",
@@ -281,12 +295,23 @@ func TestStatefulSetAndDaemonSetStatus(t *testing.T) {
 	done, _ = statefulSetStatus(sts)
 	assert.False(t, done)
 
+	// A partition of 1 updates one of the two pods, and the revision stays r1.
+	//nolint:exhaustruct_v5 // only the partition matters here.
+	sts.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: new(int32(1))}
+	sts.Status.UpdatedReplicas = 1
+	done, _ = statefulSetStatus(sts)
+	assert.True(t, done, "a partitioned rollout is done when the pods from the partition up are updated")
+
+	sts.Status.UpdatedReplicas = 0
+	done, _ = statefulSetStatus(sts)
+	assert.False(t, done)
+
 	sts.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType
 	done, _ = statefulSetStatus(sts)
 	assert.True(t, done, "OnDelete rollouts are driven by people, so there is nothing to wait for")
 
 	ds := &appsv1.DaemonSet{ //nolint:exhaustruct_v5
-		ObjectMeta: metav1.ObjectMeta{Generation: 1}, //nolint:exhaustruct_v5
+		Generation: 1, //nolint:exhaustruct_v5
 		Status: appsv1.DaemonSetStatus{ //nolint:exhaustruct_v5
 			ObservedGeneration: 1, DesiredNumberScheduled: 3, UpdatedNumberScheduled: 3, NumberAvailable: 3,
 		},
@@ -303,7 +328,7 @@ func TestStatefulSetAndDaemonSetStatus(t *testing.T) {
 func TestWaitRolloutReturnsWhenDone(t *testing.T) {
 	t.Parallel()
 
-	d := deployment("prod", "web", nil)
+	d := deployment(webName, nil)
 	d.Generation = 1
 	d.Status = appsv1.DeploymentStatus{ //nolint:exhaustruct_v5
 		ObservedGeneration: 1, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2,
@@ -311,19 +336,21 @@ func TestWaitRolloutReturnsWhenDone(t *testing.T) {
 
 	client := newTestClient(d)
 
-	require.NoError(t, client.WaitRollout(t.Context(), Ref{Kind: KindDeployment, Namespace: "prod", Name: "web"}, time.Minute))
+	ref := Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: webName}
+
+	require.NoError(t, client.WaitRollout(t.Context(), ref, time.Minute))
 }
 
 func TestWaitRolloutStopsWithTheContext(t *testing.T) {
 	t.Parallel()
 
-	d := deployment("prod", "web", nil) // status is all zero: never complete
+	d := deployment(webName, nil) // status is all zero: never complete
 	client := newTestClient(d)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 
-	err := client.WaitRollout(ctx, Ref{Kind: KindDeployment, Namespace: "prod", Name: "web"}, time.Hour)
+	err := client.WaitRollout(ctx, Ref{Kind: KindDeployment, Namespace: prodNamespace, Name: webName}, time.Hour)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -336,21 +363,21 @@ func TestPullSecretAuth(t *testing.T) {
 	require.NoError(t, err)
 
 	client := newTestClient(&corev1.Secret{ //nolint:exhaustruct_v5
-		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "regcred"}, //nolint:exhaustruct_v5
-		Type:       corev1.SecretTypeDockerConfigJson,
-		Data:       map[string][]byte{corev1.DockerConfigJsonKey: config},
+		Namespace: prodNamespace, Name: pullSecret, //nolint:exhaustruct_v5
+		Type: corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: config},
 	})
 
-	creds, found, err := client.PullSecretAuth(t.Context(), "prod", []string{"regcred"}, "ghcr.io")
+	creds, found, err := client.PullSecretAuth(t.Context(), prodNamespace, []string{pullSecret}, "ghcr.io")
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.Equal(t, "bob", creds.Username)
 
-	_, found, err = client.PullSecretAuth(t.Context(), "prod", []string{"regcred"}, "gcr.io")
+	_, found, err = client.PullSecretAuth(t.Context(), prodNamespace, []string{pullSecret}, "gcr.io")
 	require.NoError(t, err)
 	assert.False(t, found)
 
-	_, _, err = client.PullSecretAuth(t.Context(), "prod", []string{"missing"}, "ghcr.io")
+	_, _, err = client.PullSecretAuth(t.Context(), prodNamespace, []string{"missing"}, "ghcr.io")
 	require.Error(t, err)
 }
 

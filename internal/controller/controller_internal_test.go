@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +28,20 @@ const (
 	dockerHub = "https://registry-1.docker.io"
 	oldDigest = "sha256:0ld"
 	newDigest = "sha256:n3w"
+
+	testNamespace = "default"
+	latestTag     = "latest"
+	redisName     = "redis"
+	appContainer  = "app"
+	v120          = "1.2.0"
+	v130          = "1.3.0"
+	nginxName     = "nginx"
+)
+
+var (
+	errNotFound     = errors.New("not found")
+	errNoSuchImage  = errors.New("no such image")
+	errRegistryDown = errors.New("registry is down")
 )
 
 // fakeCluster is an in-memory Cluster. Pods are described directly by the
@@ -38,6 +52,7 @@ type fakeCluster struct {
 	workloads map[k8s.Ref]k8s.Workload
 	imageIDs  map[string][]string // "<ref>/<container>" -> ready pods' image IDs
 	inFlight  map[k8s.Ref]bool    // rollout not finished
+	failed    map[k8s.Ref]bool    // last rollout failed
 	waitErr   error
 	pullAuth  map[string]dockerconfig.Credentials // registry host -> credentials
 
@@ -52,36 +67,13 @@ func newFakeCluster() *fakeCluster {
 		workloads: map[k8s.Ref]k8s.Workload{},
 		imageIDs:  map[string][]string{},
 		inFlight:  map[k8s.Ref]bool{},
+		failed:    map[k8s.Ref]bool{},
 		waitErr:   nil,
 		pullAuth:  map[string]dockerconfig.Credentials{},
 		gets:      nil,
 		restarts:  nil,
 		setImages: nil,
 	}
-}
-
-// add registers a workload with one container per (name, image, policy) and
-// the image IDs its ready pods report for the first container.
-func (f *fakeCluster) add(
-	kind k8s.Kind, namespace, name string,
-	labels, annotations map[string]string,
-	containers []corev1.Container,
-	runningImageIDs ...string,
-) k8s.Ref {
-	ref := k8s.Ref{Kind: kind, Namespace: namespace, Name: name}
-
-	f.workloads[ref] = k8s.Workload{
-		Ref:         ref,
-		Labels:      labels,
-		Annotations: annotations,
-		Selector:    nil,
-		Containers:  containers,
-		PullSecrets: nil,
-	}
-
-	f.imageIDs[ref.String()+"/"+containers[0].Name] = runningImageIDs
-
-	return ref
 }
 
 func (f *fakeCluster) ListWatched(_ context.Context, _ []string, _ string) ([]k8s.Workload, error) {
@@ -107,7 +99,7 @@ func (f *fakeCluster) Get(_ context.Context, ref k8s.Ref) (k8s.Workload, error) 
 
 	workload, ok := f.workloads[ref]
 	if !ok {
-		return k8s.Workload{}, fmt.Errorf("%s not found", ref)
+		return k8s.Workload{}, fmt.Errorf("%s %w", ref, errNotFound)
 	}
 
 	return workload, nil
@@ -117,7 +109,7 @@ func (f *fakeCluster) ReadyImageIDs(_ context.Context, workload k8s.Workload, co
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	ids := f.imageIDs[workload.Ref.String()+"/"+container]
+	ids := f.imageIDs[workload.String()+"/"+container]
 	if len(ids) == 0 {
 		return nil, k8s.ContainerNotFoundError{Container: container, Namespace: workload.Namespace, Name: workload.Name}
 	}
@@ -147,6 +139,10 @@ func (f *fakeCluster) RolloutStatus(_ context.Context, ref k8s.Ref) (bool, strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.failed[ref] {
+		return false, "", fmt.Errorf("%w: progress deadline exceeded", k8s.ErrRolloutFailed)
+	}
+
 	if f.inFlight[ref] {
 		return false, "1 of 3 replicas updated", nil
 	}
@@ -170,6 +166,30 @@ func (f *fakeCluster) PullSecretAuth(
 	creds, ok := f.pullAuth[registryHost]
 
 	return creds, ok, nil
+}
+
+// add registers a workload with one container per (name, image, policy) and
+// the image IDs its ready pods report for the first container.
+func (f *fakeCluster) add(
+	kind k8s.Kind, namespace, name string,
+	labels, annotations map[string]string,
+	containers []corev1.Container,
+	runningImageIDs ...string,
+) k8s.Ref {
+	ref := k8s.Ref{Kind: kind, Namespace: namespace, Name: name}
+
+	f.workloads[ref] = k8s.Workload{
+		Ref:         ref,
+		Labels:      labels,
+		Annotations: annotations,
+		Selector:    nil,
+		Containers:  containers,
+		PullSecrets: nil,
+	}
+
+	f.imageIDs[ref.String()+"/"+containers[0].Name] = runningImageIDs
+
+	return ref
 }
 
 func (f *fakeCluster) restartCount() int {
@@ -215,7 +235,7 @@ func (f *fakeRegistries) Digest(_ context.Context, ref imageref.Ref, auth authn.
 
 	digest, ok := f.digests[ref.Key()]
 	if !ok {
-		return "", fmt.Errorf("no such image %s", ref)
+		return "", fmt.Errorf("%w %s", errNoSuchImage, ref)
 	}
 
 	return digest, nil
@@ -270,7 +290,7 @@ func newHarness(t *testing.T, mutate func(cfg *Config)) *harness {
 		mutate(&cfg)
 	}
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	cluster := newFakeCluster()
 	registries := newFakeRegistries()
 	store := state.NewStore(nil)
@@ -289,13 +309,13 @@ func newHarness(t *testing.T, mutate func(cfg *Config)) *harness {
 }
 
 func alwaysPull(name, image string) corev1.Container {
-	return corev1.Container{Name: name, Image: image, ImagePullPolicy: corev1.PullAlways}
+	return corev1.Container{Name: name, Image: image, ImagePullPolicy: corev1.PullAlways} //nolint:exhaustruct_v5
 }
 
 func staticNginx(cfg *Config) {
-	cfg.Images = []registry.Image{{Name: "nginx", Registry: dockerHub, Tag: "latest"}}
+	cfg.Images = []registry.Image{{Name: nginxName, Registry: dockerHub, Tag: latestTag}}
 	cfg.Deployments = []Deployment{
-		{Kind: "", Name: "nginx-deployment", Namespace: "default", Container: "nginx", Image: "nginx"},
+		{Kind: "", Name: "nginx-deployment", Namespace: testNamespace, Container: nginxName, Image: nginxName},
 	}
 }
 
@@ -305,14 +325,14 @@ func TestStaticRestartsOnceWhenDigestDiffers(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, staticNginx)
-	ref := h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	ref := h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
 
 	assert.Equal(t, []k8s.Ref{ref}, h.cluster.restarts)
-	assert.InDelta(t, 1, h.metrics.Restarts.Value("Deployment", "default", "nginx-deployment"), 0)
+	assert.InDelta(t, 1, h.metrics.Restarts.Value("Deployment", testNamespace, "nginx-deployment"), 0)
 
 	// The pods still report the old image (the rollout has not got far):
 	// restarting again for the same digest would be a loop.
@@ -329,8 +349,8 @@ func TestNoRestartWhenAlreadyRunningTheDigest(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, staticNginx)
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")},
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")},
 		"docker.io/library/nginx@"+newDigest, "docker.io/library/nginx@"+newDigest)
 	h.registries.digests[nginxKey] = newDigest
 
@@ -343,8 +363,8 @@ func TestOneStalePodIsEnoughToRestart(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, staticNginx)
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")},
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")},
 		"docker.io/library/nginx@"+newDigest, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
@@ -359,16 +379,16 @@ func TestImagesAreMatchedExactlyNotByPrefix(t *testing.T) {
 	h := newHarness(t, func(cfg *Config) {
 		staticNginx(cfg)
 		cfg.Deployments = append(cfg.Deployments,
-			Deployment{Kind: "", Name: "exporter", Namespace: "default", Container: "exporter", Image: "nginx-exporter"},
-			Deployment{Kind: "", Name: "other", Namespace: "default", Container: "o", Image: "library/nginx"},
+			Deployment{Kind: "", Name: "exporter", Namespace: testNamespace, Container: "exporter", Image: "nginx-exporter"},
+			Deployment{Kind: "", Name: "other", Namespace: testNamespace, Container: "o", Image: "library/nginx"},
 		)
 	})
-	h.cluster.add(k8s.KindDeployment, "default", "exporter", nil, nil,
+	h.cluster.add(k8s.KindDeployment, testNamespace, "exporter", nil, nil,
 		[]corev1.Container{alwaysPull("exporter", "nginx-exporter:latest")}, "docker.io/library/nginx-exporter@"+oldDigest)
-	h.cluster.add(k8s.KindDeployment, "default", "other", nil, nil,
+	h.cluster.add(k8s.KindDeployment, testNamespace, "other", nil, nil,
 		[]corev1.Container{alwaysPull("o", "library/nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -387,16 +407,16 @@ func TestStatefulSetAndDaemonSetKinds(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, func(cfg *Config) {
-		cfg.Images = []registry.Image{{Name: "nginx", Registry: dockerHub, Tag: "latest"}}
+		cfg.Images = []registry.Image{{Name: nginxName, Registry: dockerHub, Tag: latestTag}}
 		cfg.Deployments = []Deployment{
-			{Kind: "StatefulSet", Name: "db", Namespace: "data", Container: "nginx", Image: "nginx"},
-			{Kind: "DaemonSet", Name: "agent", Namespace: "kube-system", Container: "nginx", Image: "nginx"},
+			{Kind: "StatefulSet", Name: "db", Namespace: "data", Container: nginxName, Image: nginxName},
+			{Kind: "DaemonSet", Name: "agent", Namespace: "kube-system", Container: nginxName, Image: nginxName},
 		}
 	})
 	sts := h.cluster.add(k8s.KindStatefulSet, "data", "db", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	ds := h.cluster.add(k8s.KindDaemonSet, "kube-system", "agent", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -408,8 +428,10 @@ func TestSkipsWhenImagePullPolicyIsNotAlways(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, staticNginx)
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{{Name: "nginx", Image: "nginx:latest", ImagePullPolicy: corev1.PullIfNotPresent}},
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{
+			{Name: nginxName, Image: "nginx:latest", ImagePullPolicy: corev1.PullIfNotPresent}, //nolint:exhaustruct_v5
+		},
 		"docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
@@ -422,8 +444,8 @@ func TestSkipsWhileARolloutIsInProgress(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, staticNginx)
-	ref := h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	ref := h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.cluster.inFlight[ref] = true
 	h.registries.digests[nginxKey] = newDigest
 
@@ -435,6 +457,29 @@ func TestSkipsWhileARolloutIsInProgress(t *testing.T) {
 	assert.Len(t, h.cluster.restarts, 1)
 }
 
+func TestAFailedRolloutDoesNotBlockTheNextDigest(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, staticNginx)
+	ref := h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	h.registries.digests[nginxKey] = newDigest
+
+	h.ctrl.checkAndUpdate(t.Context(), "")
+	assert.Equal(t, 1, h.cluster.restartCount())
+
+	// The new image crashes, and the rollout passes its progress deadline.
+	h.cluster.failed[ref] = true
+
+	h.ctrl.checkAndUpdate(t.Context(), "")
+	assert.Equal(t, 1, h.cluster.restartCount(), "the same digest is not restarted again")
+
+	// A fix is pushed under the same tag: it must reach the workload.
+	h.registries.digests[nginxKey] = "sha256:f1x"
+	h.ctrl.checkAndUpdate(t.Context(), "")
+	assert.Equal(t, 2, h.cluster.restartCount())
+}
+
 func TestDryRunChangesNothing(t *testing.T) {
 	t.Parallel()
 
@@ -442,8 +487,8 @@ func TestDryRunChangesNothing(t *testing.T) {
 		staticNginx(cfg)
 		cfg.DryRun = true
 	})
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -459,16 +504,16 @@ func TestRegistryFailureIsReportedAndTheOthersStillRun(t *testing.T) {
 
 	h := newHarness(t, func(cfg *Config) {
 		staticNginx(cfg)
-		cfg.Images = append(cfg.Images, registry.Image{Name: "redis", Registry: dockerHub, Tag: "latest"})
+		cfg.Images = append(cfg.Images, registry.Image{Name: redisName, Registry: dockerHub, Tag: latestTag})
 		cfg.Deployments = append(cfg.Deployments,
-			Deployment{Kind: "", Name: "cache", Namespace: "default", Container: "redis", Image: "redis"})
+			Deployment{Kind: "", Name: "cache", Namespace: testNamespace, Container: redisName, Image: redisName})
 	})
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
-	h.cluster.add(k8s.KindDeployment, "default", "cache", nil, nil,
-		[]corev1.Container{alwaysPull("redis", "redis:latest")}, "docker.io/library/redis@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "cache", nil, nil,
+		[]corev1.Container{alwaysPull(redisName, "redis:latest")}, "docker.io/library/redis@"+oldDigest)
 	h.registries.digests["index.docker.io/library/redis:latest"] = newDigest
-	h.registries.failing[nginxKey] = errors.New("registry is down")
+	h.registries.failing[nginxKey] = errRegistryDown
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
 
@@ -485,7 +530,7 @@ func TestFilterLimitsTheCheck(t *testing.T) {
 		staticNginx(cfg)
 		cfg.Images = append(cfg.Images, registry.Image{Name: "myorg/myapp", Registry: dockerHub, Tag: "stable"})
 		cfg.Deployments = append(cfg.Deployments,
-			Deployment{Kind: "", Name: "app", Namespace: "default", Container: "app", Image: "myorg/myapp"})
+			Deployment{Kind: "", Name: "app", Namespace: testNamespace, Container: appContainer, Image: "myorg/myapp"})
 	})
 	h.registries.digests[nginxKey] = newDigest
 	h.registries.digests["index.docker.io/myorg/myapp:stable"] = newDigest
@@ -510,11 +555,11 @@ func TestDiscoveryFindsWorkloadsAndSharesOneRegistryRequest(t *testing.T) {
 
 	labels, annotations := discovered(nil)
 	one := h.cluster.add(k8s.KindDeployment, "team-a", "web", labels, annotations,
-		[]corev1.Container{alwaysPull("app", "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
+		[]corev1.Container{alwaysPull(appContainer, "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
 	two := h.cluster.add(k8s.KindStatefulSet, "team-b", "worker", labels, annotations,
-		[]corev1.Container{alwaysPull("app", "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
+		[]corev1.Container{alwaysPull(appContainer, "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
 	h.cluster.add(k8s.KindDeployment, "team-c", "unlabelled", nil, nil,
-		[]corev1.Container{alwaysPull("app", "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
+		[]corev1.Container{alwaysPull(appContainer, "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
 	h.registries.digests["ghcr.io/me/app:stable"] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -529,13 +574,13 @@ func TestDiscoveryHonoursTheContainersAnnotationAndPinnedDigests(t *testing.T) {
 
 	h := newHarness(t, withDiscovery)
 
-	labels, annotations := discovered(map[string]string{policy.AnnotationContainers: "app"})
-	h.cluster.add(k8s.KindDeployment, "default", "web", labels, annotations, []corev1.Container{
-		alwaysPull("app", "ghcr.io/me/app:stable"),
+	labels, annotations := discovered(map[string]string{policy.AnnotationContainers: appContainer})
+	h.cluster.add(k8s.KindDeployment, testNamespace, "web", labels, annotations, []corev1.Container{
+		alwaysPull(appContainer, "ghcr.io/me/app:stable"),
 		alwaysPull("proxy", "ghcr.io/me/proxy:stable"),
 	}, "ghcr.io/me/app@"+oldDigest)
-	h.cluster.add(k8s.KindDeployment, "default", "pinned", labels, nil, []corev1.Container{
-		alwaysPull("app", "ghcr.io/me/pinned@sha256:abc"),
+	h.cluster.add(k8s.KindDeployment, testNamespace, "pinned", labels, nil, []corev1.Container{
+		alwaysPull(appContainer, "ghcr.io/me/pinned@sha256:abc"),
 	}, "ghcr.io/me/pinned@sha256:abc")
 	h.registries.digests["ghcr.io/me/app:stable"] = newDigest
 
@@ -551,8 +596,8 @@ func TestDiscoveryIgnoresWorkloadsWithBrokenAnnotations(t *testing.T) {
 	h := newHarness(t, withDiscovery)
 
 	labels, annotations := discovered(map[string]string{policy.AnnotationSemver: "not a constraint"})
-	h.cluster.add(k8s.KindDeployment, "default", "web", labels, annotations,
-		[]corev1.Container{alwaysPull("app", "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "web", labels, annotations,
+		[]corev1.Container{alwaysPull(appContainer, "ghcr.io/me/app:stable")}, "ghcr.io/me/app@"+oldDigest)
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
 
@@ -569,8 +614,8 @@ func TestConfiguredWorkloadIsNotWatchedTwice(t *testing.T) {
 	})
 
 	labels, annotations := discovered(nil)
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", labels, annotations,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", labels, annotations,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -585,8 +630,8 @@ func TestDiscoveryUsesTheWorkloadsPullSecret(t *testing.T) {
 	h := newHarness(t, withDiscovery)
 
 	labels, annotations := discovered(nil)
-	ref := h.cluster.add(k8s.KindDeployment, "default", "web", labels, annotations,
-		[]corev1.Container{alwaysPull("app", "registry.example.com/team/app:stable")},
+	ref := h.cluster.add(k8s.KindDeployment, testNamespace, "web", labels, annotations,
+		[]corev1.Container{alwaysPull(appContainer, "registry.example.com/team/app:stable")},
 		"registry.example.com/team/app@"+oldDigest)
 
 	workload := h.cluster.workloads[ref]
@@ -603,16 +648,14 @@ func TestDiscoveryUsesTheWorkloadsPullSecret(t *testing.T) {
 	assert.Len(t, h.cluster.restarts, 1)
 }
 
-func semverWorkload(h *harness, image string, extra map[string]string) k8s.Ref {
+func semverWorkload(h *harness, image string, extra map[string]string) {
 	annotations := map[string]string{policy.AnnotationSemver: "^1"}
-	for key, value := range extra {
-		annotations[key] = value
-	}
+	maps.Copy(annotations, extra)
 
 	labels, annotations := discovered(annotations)
 
-	return h.cluster.add(k8s.KindDeployment, "default", "api", labels, annotations,
-		[]corev1.Container{alwaysPull("app", image)}, "ghcr.io/me/app@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "api", labels, annotations,
+		[]corev1.Container{alwaysPull(appContainer, image)}, "ghcr.io/me/app@"+oldDigest)
 }
 
 func TestSemverMovesToTheNewestMatchingTag(t *testing.T) {
@@ -620,7 +663,7 @@ func TestSemverMovesToTheNewestMatchingTag(t *testing.T) {
 
 	h := newHarness(t, withDiscovery)
 	semverWorkload(h, "ghcr.io/me/app:1.2.0", nil)
-	h.registries.tags["ghcr.io/me/app"] = []string{"latest", "1.2.0", "1.10.0", "1.9.9", "2.0.0", "1.11.0-rc.1"}
+	h.registries.tags["ghcr.io/me/app"] = []string{latestTag, v120, "1.10.0", "1.9.9", "2.0.0", "1.11.0-rc.1"}
 	h.registries.digests["ghcr.io/me/app:1.2.0"] = oldDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -628,7 +671,7 @@ func TestSemverMovesToTheNewestMatchingTag(t *testing.T) {
 	assert.Equal(t, []string{"Deployment/default/api/app=ghcr.io/me/app:1.10.0"}, h.cluster.setImages)
 	assert.Empty(t, h.cluster.restarts, "the tag change is the rollout; no extra restart")
 	assert.Empty(t, h.registries.calls(), "no digest check for a workload that was just moved")
-	assert.InDelta(t, 1, h.metrics.TagUpdates.Value("Deployment", "default", "api"), 0)
+	assert.InDelta(t, 1, h.metrics.TagUpdates.Value("Deployment", testNamespace, "api"), 0)
 }
 
 func TestSemverNeverDowngrades(t *testing.T) {
@@ -638,7 +681,7 @@ func TestSemverNeverDowngrades(t *testing.T) {
 	// The workload runs 1.5.0, which is outside "~1.2": the newest tag that
 	// does satisfy the constraint (1.2.5) is older, and must not be applied.
 	semverWorkload(h, "ghcr.io/me/app:1.5.0", map[string]string{policy.AnnotationSemver: "~1.2"})
-	h.registries.tags["ghcr.io/me/app"] = []string{"1.2.0", "1.2.5", "1.5.0"}
+	h.registries.tags["ghcr.io/me/app"] = []string{v120, "1.2.5", "1.5.0"}
 	h.registries.digests["ghcr.io/me/app:1.5.0"] = oldDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -651,7 +694,7 @@ func TestSemverDryRunReportsWithoutChanging(t *testing.T) {
 
 	h := newHarness(t, withDiscovery)
 	semverWorkload(h, "ghcr.io/me/app:1.2.0", map[string]string{policy.AnnotationDryRun: "true"})
-	h.registries.tags["ghcr.io/me/app"] = []string{"1.2.0", "1.3.0"}
+	h.registries.tags["ghcr.io/me/app"] = []string{v120, v130}
 	h.registries.digests["ghcr.io/me/app:1.2.0"] = oldDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -668,7 +711,7 @@ func TestFailedTagRolloutIsRolledBackAndNotRetried(t *testing.T) {
 		cfg.Rollback = true
 	})
 	semverWorkload(h, "ghcr.io/me/app:1.2.0", nil)
-	h.registries.tags["ghcr.io/me/app"] = []string{"1.2.0", "1.3.0"}
+	h.registries.tags["ghcr.io/me/app"] = []string{v120, v130}
 	h.registries.digests["ghcr.io/me/app:1.2.0"] = oldDigest
 	h.cluster.waitErr = fmt.Errorf("%w: image does not start", k8s.ErrRolloutFailed)
 
@@ -679,9 +722,9 @@ func TestFailedTagRolloutIsRolledBackAndNotRetried(t *testing.T) {
 		"Deployment/default/api/app=ghcr.io/me/app:1.3.0",
 		"Deployment/default/api/app=ghcr.io/me/app:1.2.0", // the rollback
 	}, h.cluster.setImages)
-	assert.InDelta(t, 1, h.metrics.Rollbacks.Value("Deployment", "default", "api"), 0)
+	assert.InDelta(t, 1, h.metrics.Rollbacks.Value("Deployment", testNamespace, "api"), 0)
 	assert.InDelta(t, 1, h.metrics.Rollouts.Value("failed"), 0)
-	assert.Contains(t, h.store.RejectedTags("Deployment/default/api/app"), "1.3.0")
+	assert.Contains(t, h.store.RejectedTags("Deployment/default/api/app"), v130)
 
 	// The next cycle sees 1.2.0 again, and must not pick the bad 1.3.0.
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -697,7 +740,7 @@ func TestFailedRolloutWithoutRollbackKeepsTheNewTag(t *testing.T) {
 		cfg.WaitRollout = true
 	})
 	semverWorkload(h, "ghcr.io/me/app:1.2.0", nil)
-	h.registries.tags["ghcr.io/me/app"] = []string{"1.2.0", "1.3.0"}
+	h.registries.tags["ghcr.io/me/app"] = []string{v120, v130}
 	h.cluster.waitErr = fmt.Errorf("%w: timed out", k8s.ErrRolloutFailed)
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -714,8 +757,8 @@ func TestSuccessfulRolloutIsCounted(t *testing.T) {
 		staticNginx(cfg)
 		cfg.WaitRollout = true
 	})
-	h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-		[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+	h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+		[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 	h.registries.digests[nginxKey] = newDigest
 
 	h.ctrl.checkAndUpdate(t.Context(), "")
@@ -733,8 +776,8 @@ func TestStateSurvivesAControllerRestart(t *testing.T) {
 		h := newHarness(t, staticNginx)
 		h.store = state.NewStore(state.File{Path: path})
 		h.ctrl.store = h.store
-		h.cluster.add(k8s.KindDeployment, "default", "nginx-deployment", nil, nil,
-			[]corev1.Container{alwaysPull("nginx", "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
+		h.cluster.add(k8s.KindDeployment, testNamespace, "nginx-deployment", nil, nil,
+			[]corev1.Container{alwaysPull(nginxName, "nginx:latest")}, "docker.io/library/nginx@"+oldDigest)
 		h.registries.digests[nginxKey] = newDigest
 
 		return h
