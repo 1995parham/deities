@@ -12,7 +12,7 @@ require (
 	github.com/knadh/koanf/v2 v2.4.1
 	github.com/pterm/pterm v0.12.85
 	github.com/stretchr/testify v1.12.1
-	github.com/tidwall/pretty v1.3.1
+	github.com/tidwall/pretty v1.4.0
 	go.uber.org/fx v1.24.0
 	k8s.io/api v0.38.0
 	k8s.io/apimachinery v0.38.0
