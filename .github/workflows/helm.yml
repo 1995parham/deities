@@ -1,7 +1,13 @@
 ---
 name: helm
 on:
-  - push
+  push:
+  # Publishes the chart of a tag that exists, when its own run failed.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag whose chart is published, e.g. v3.1.0"
+        required: true
 
 jobs:
   test:
@@ -40,24 +46,26 @@ jobs:
 
   release:
     runs-on: ubuntu-latest
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+    env:
+      VERSION: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: set up helm
         uses: azure/setup-helm@v5
 
       - name: login to github container registry using helm
         run: |
-          echo ${{ secrets.GITHUB_TOKEN }} | helm registry login "ghcr.io/$GITHUB_REPOSITORY" --username ${{ github.repository_owner }} --password-stdin
+          echo ${{ secrets.GITHUB_TOKEN }} | helm registry login ghcr.io --username ${{ github.repository_owner }} --password-stdin
 
       - name: package helm chart
         run: |
-          version=${{ github.ref_name }}
-          helm package --version "${version##v}" --app-version "${version}" "./charts/deities"
+          helm package --version "${VERSION##v}" --app-version "${VERSION}" "./charts/deities"
 
       - name: publish chart to github container registry
         run: |
-          version=${{ github.ref_name }}
-          helm push "deities-${version##v}".tgz "oci://ghcr.io/$GITHUB_REPOSITORY-chart"
+          helm push "deities-${VERSION##v}".tgz "oci://ghcr.io/$GITHUB_REPOSITORY-chart"
