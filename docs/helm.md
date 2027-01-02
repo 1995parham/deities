@@ -1,6 +1,6 @@
 # The Helm chart
 
-[README](../README.md) has the first steps. To install the chart from a clone of the repository, give its folder:
+[README](../README.md) has the first steps. From inside a clone of the repository:
 
 ```bash
 helm install deities ./charts/deities -n deities-system --create-namespace

@@ -21,12 +21,16 @@ Deities watches your container registries, and when a new image is out, it updat
 
 ## Quick start
 
-**1. Install it** with [Helm](https://helm.sh).
+**1. Install it** with [Helm](https://helm.sh), from this repository.
 
 ```bash
-helm install deities oci://ghcr.io/1995parham/deities-chart/deities \
+git clone https://github.com/1995parham/deities.git
+helm install deities ./deities/charts/deities \
   --namespace deities-system --create-namespace
 ```
+
+> [!NOTE]
+> The published chart, v3.0.0, is older than this page: it does not know the label yet, and it prints registry passwords to its log.
 
 To see what it would do before you trust it, add `--set config.controller.dry_run=true`.
 
