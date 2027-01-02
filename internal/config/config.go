@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/1995parham/deities/internal/controller"
 	"github.com/1995parham/deities/internal/k8s"
 	"github.com/1995parham/deities/internal/logger"
 	"github.com/1995parham/deities/internal/notify"
+	"github.com/1995parham/deities/internal/registry"
 	"github.com/1995parham/deities/internal/server"
 	"github.com/1995parham/deities/internal/state"
 	"github.com/knadh/koanf/parsers/toml/v2"
@@ -22,7 +25,16 @@ import (
 	"go.uber.org/fx"
 )
 
-const prefix = "deities_"
+const (
+	prefix = "deities_"
+
+	// mask stands for a secret in the configuration that is logged at startup.
+	mask = "******"
+)
+
+// placeholder matches a value that only names an environment variable. It is
+// not a secret, and seeing it helps to find a variable that is not set.
+var placeholder = regexp.MustCompile(`^\$\{\w+\}$`)
 
 type Config struct {
 	fx.Out `validate:"-"`
@@ -70,13 +82,45 @@ func Provide() (Config, error) {
 		return Config{}, fmt.Errorf("unmarshalling configuration: %w", err) //nolint:exhaustruct_v5 // zero value on error.
 	}
 
-	dump(instance)
+	dump(redacted(instance))
 
 	if err := instance.Validate(); err != nil {
 		return Config{}, err //nolint:exhaustruct_v5 // zero value on error.
 	}
 
 	return instance, nil
+}
+
+// redacted returns a copy of the configuration that is safe to log: every
+// password, token and notification URL (a Slack URL is a credential) is masked.
+func redacted(instance Config) Config {
+	instance.Server.WebhookToken = redact(instance.Server.WebhookToken)
+
+	instance.Controller.Registries = slices.Clone(instance.Controller.Registries)
+	for i, reg := range instance.Controller.Registries {
+		if reg.Auth != nil {
+			instance.Controller.Registries[i].Auth = &registry.RegistryAuth{
+				Username: reg.Auth.Username,
+				Password: redact(reg.Auth.Password),
+			}
+		}
+	}
+
+	instance.Notify.Channels = slices.Clone(instance.Notify.Channels)
+	for i, channel := range instance.Notify.Channels {
+		instance.Notify.Channels[i].URL = redact(channel.URL)
+		instance.Notify.Channels[i].Token = redact(channel.Token)
+	}
+
+	return instance
+}
+
+func redact(value string) string {
+	if value == "" || placeholder.MatchString(value) {
+		return value
+	}
+
+	return mask
 }
 
 // dump writes the effective configuration so that a failed validation can be
